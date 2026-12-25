@@ -766,8 +766,14 @@ class TensorShardDataset(IterableDataset):
         self.fog_aug_v2 = fog_aug_v2
 
     def __iter__(self) -> Iterator[dict[str, object]]:
-        rng = random.Random(self.seed)
+        worker_info = torch.utils.data.get_worker_info()
         paths = self.shard_paths[self.start_shard:]
+        if worker_info is not None:
+            # Split shards across DataLoader workers so workers NEVER duplicate the same matches!
+            paths = paths[worker_info.id :: worker_info.num_workers]
+            rng = random.Random(self.seed + worker_info.id * 9973)
+        else:
+            rng = random.Random(self.seed)
         if self.shuffle:
             paths = list(paths)
             rng.shuffle(paths)
