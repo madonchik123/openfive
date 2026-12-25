@@ -18,8 +18,18 @@ from __future__ import annotations
 import json
 import math
 import random
+import time
 from pathlib import Path
 from typing import Iterator
+
+try:
+    import orjson  # type: ignore
+
+    def _loads(line: str | bytes):
+        return orjson.loads(line)
+except ImportError:
+    def _loads(line: str | bytes):
+        return json.loads(line)
 
 import numpy as np
 import torch
@@ -150,10 +160,10 @@ def _map_order_v1(o_type: int, ord_row: dict, my_x: float, my_y: float) -> int:
 def load_shard_records(path: Path, vocab: GameVocab, winning_only: bool = False) -> list[dict]:
     with path.open("rb") as fh, zstd.ZstdDecompressor().stream_reader(fh) as reader:
         raw = reader.read()
-    lines = raw.decode("utf-8", errors="ignore").splitlines()
+    lines = raw.splitlines()
     if not lines:
         return []
-    header = json.loads(lines[0])
+    header = _loads(lines[0])
     is_v2 = header.get("schema_version") == "v2"
     winner = int(header.get("winner", 0))
     hero_names_by_eid = {int(k): str(v) for k, v in (header.get("heroes") or {}).items()}
@@ -162,7 +172,7 @@ def load_shard_records(path: Path, vocab: GameVocab, winning_only: bool = False)
     for line in lines[1:]:
         if not line:
             continue
-        frame = json.loads(line)
+        frame = _loads(line)
         orders = frame.get("ord") or []
         heroes = frame.get("h") or []
         if not orders or not heroes:
@@ -420,12 +430,14 @@ class ReplaySequenceDataset(IterableDataset):
             paths = list(paths)
             rng.shuffle(paths)
         for p in paths:
+            t0 = time.monotonic()
             try:
                 recs = load_shard_records(p, self.vocab, winning_only=self.winning_only)
             except Exception as exc:
-                print(f"[data] skipping unreadable shard {p.name}: {exc}")
+                print(f"[data] skipping unreadable shard {p.name}: {exc}", flush=True)
                 continue
             n_seq = len(recs) // self.seq_len
+            print(f"[data] loaded {p.name}: {len(recs)} steps ({n_seq} seqs) in {time.monotonic() - t0:.1f}s", flush=True)
             idxs = list(range(n_seq))
             if self.shuffle:
                 rng.shuffle(idxs)

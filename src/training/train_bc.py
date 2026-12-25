@@ -275,13 +275,14 @@ def main() -> int:
             opt.zero_grad(set_to_none=True)
             cursor.global_step += 1
 
-            if cursor.global_step % 10 == 0 or cursor.global_step == max_steps:
+            if cursor.global_step in (1, 5) or cursor.global_step % 10 == 0 or cursor.global_step == max_steps:
                 elapsed = time.time() - t_start
                 print(
                     f"[step {cursor.global_step}/{max_steps}] "
                     f"loss={last_metrics['loss']:.4f} act={last_metrics['act']:.4f} "
                     f"loc={last_metrics['loc']:.4f} win={last_metrics['win']:.4f} "
-                    f"elapsed={elapsed:.1f}s"
+                    f"elapsed={elapsed:.1f}s",
+                    flush=True,
                 )
 
             if cursor.global_step % save_every == 0 or ckpt_mgr.stop_requested:
