@@ -20,8 +20,8 @@ data:
   hf_dataset_repo: "madonchik123/openfive-replays"
 
 training:
-  micro_batch_size: 64
-  grad_accum_steps: 4       # effective batch = 256 sequences x 16 steps = 4,096 timesteps
+  micro_batch_size: 128     # 64 seqs per T4 GPU via DataParallel (~6 GiB / 15 GiB each)
+  grad_accum_steps: 2       # effective batch = 256 sequences x 16 steps = 4,096 timesteps
   activation_checkpointing: false
   max_steps: 50000
 

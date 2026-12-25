@@ -315,6 +315,14 @@ def main() -> int:
             rep = transfer_weights(src_state, model)
             print(f"[surgery] no checkpoint to resume; warm-started from {args.init_from} ({sum(1 for v in rep.values() if v == 'exact')} exact)")
 
+    # Auto-use all visible GPUs (e.g. Kaggle 2x T4!) while keeping saved checkpoints single-GPU compatible.
+    if device.type == "cuda" and torch.cuda.device_count() > 1:
+        n_gpu = torch.cuda.device_count()
+        print(f"[train] DataParallel enabled across {n_gpu} GPUs!", flush=True)
+        train_model = torch.nn.DataParallel(model)
+    else:
+        train_model = model
+
     local_shards, remote_shards, hf_repo, is_bin = resolve_shards(
         cfg, hf_repo, max_shards=args.max_shards, prefer_prefix=args.prefer_prefix
     )
@@ -406,7 +414,7 @@ def main() -> int:
             b_t = {k: v.to(device, non_blocking=True) for k, v in batch.items() if k != "obs"}
 
             with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-                out, _ = model(obs)
+                out, _ = train_model(obs)
                 loss, last_metrics = compute_loss(
                     out, b_t,
                     label_smooth=label_smooth,
