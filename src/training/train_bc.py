@@ -243,6 +243,7 @@ def main() -> int:
     ap.add_argument("--max-shards", type=int, default=0)
     ap.add_argument("--stream-batch", type=int, default=5)
     ap.add_argument("--no-fog-aug-v2", action="store_true")
+    ap.add_argument("--sync-hf", action="store_true", help="Also push checkpoints to HF Hub (works alongside Google Drive!)")
     args = ap.parse_args()
 
     cfg = load_config(args.config)
@@ -342,7 +343,11 @@ def main() -> int:
 
     def flush_checkpoint(is_best: bool = False) -> None:
         ckpt_mgr.save(model, opt, cursor, cfg_hash=c_hash, scaler=scaler, metrics=last_metrics, is_best=is_best)
-        if sync_backend == "hf_hub" and hf_repo:
+        want_hf = (sync_backend == "hf_hub" or args.sync_hf) and bool(hf_repo)
+        if want_hf:
+            if not os.environ.get("HF_TOKEN"):
+                print("[ckpt] --sync-hf set but HF_TOKEN env var is empty; saved to Google Drive/local only", flush=True)
+                return
             try:
                 upload_folder_to_hf(
                     local_dir=run_dir,
@@ -351,9 +356,9 @@ def main() -> int:
                     repo_type="dataset",
                     commit_message=f"{args.run_id} step {cursor.global_step}",
                 )
-                print(f"[ckpt] synced step {cursor.global_step} -> HF Hub ({hf_repo})")
+                print(f"[ckpt] synced step {cursor.global_step} -> HF Hub ({hf_repo}/checkpoints/{args.run_id})", flush=True)
             except Exception as exc:
-                print(f"[ckpt] HF sync warning (kept locally): {exc}", file=sys.stderr)
+                print(f"[ckpt] HF sync warning (kept on Drive/local): {exc}", file=sys.stderr)
 
     while cursor.global_step < max_steps and not ckpt_mgr.stop_requested:
         if remote_shards:
