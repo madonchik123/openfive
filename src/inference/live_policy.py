@@ -99,6 +99,7 @@ class LivePolicy:
         self._last_reload_check = 0.0
         self._ckpt_mtime = 0.0
         self._smooth_offset: tuple[float, float] | None = None
+        self._smooth_intents: dict[str, float] | None = None
         self._rng = np.random.default_rng()
 
         self.m_cfg = OpenFiveConfig(
@@ -175,6 +176,7 @@ class LivePolicy:
             self.last_hero_id = hid
             self.last_move_pos = None
             self._smooth_offset = None
+            self._smooth_intents = None
             print(f"[live-policy] reset LSTM state (hero_id={hid}, t={game_time:.1f}s)", flush=True)
         self.last_game_time = game_time
 
@@ -250,19 +252,28 @@ class LivePolicy:
         lane = 360.0 + (150.0 if is_laning else 0.0) + 110.0 * p_move_loc - 50.0 * death_p
         ward = 340.0 + 140.0 * p_item_pt + (80.0 if (not is_laning and death_p < 0.35 and close_threats == 0) else 0.0)
 
-        return {
-            "fight": round(_clamp(fight, 150.0, 845.0), 1),
-            "initiate": round(_clamp(initiate, 150.0, 820.0), 1),
-            "retreat": round(_clamp(retreat, 150.0, 860.0), 1),
-            "defend_base": round(_clamp(defend_base, 200.0, 845.0), 1),
-            "tower_defense": round(_clamp(tower_defense, 200.0, 760.0), 1),
-            "objective": round(_clamp(objective, 200.0, 820.0), 1),
-            "hunt": round(_clamp(hunt, 200.0, 780.0), 1),
-            "map_farm": round(_clamp(map_farm, 200.0, 700.0), 1),
-            "lane": round(_clamp(lane, 200.0, 620.0), 1),
-            "ward": round(_clamp(ward, 200.0, 600.0), 1),
-            "push": round(_clamp(push, 200.0, 810.0), 1),
+        raw_intents = {
+            "fight": _clamp(fight, 150.0, 820.0),
+            "initiate": _clamp(initiate, 150.0, 800.0),
+            "retreat": _clamp(retreat, 150.0, 860.0),
+            "defend_base": _clamp(defend_base, 200.0, 815.0),
+            "tower_defense": _clamp(tower_defense, 200.0, 745.0),
+            "objective": _clamp(objective, 200.0, 800.0),
+            "hunt": _clamp(hunt, 200.0, 765.0),
+            "map_farm": _clamp(map_farm, 200.0, 690.0),
+            "lane": _clamp(lane, 200.0, 620.0),
+            "ward": _clamp(ward, 200.0, 600.0),
+            "push": _clamp(push, 200.0, 795.0),
         }
+        # Smooth frame-to-frame logit jitter so close scores do not thrash behaviors.
+        alpha = 0.28
+        if self._smooth_intents is None:
+            self._smooth_intents = dict(raw_intents)
+        else:
+            for k, v in raw_intents.items():
+                prev = self._smooth_intents.get(k, v)
+                self._smooth_intents[k] = prev + alpha * (v - prev)
+        return {k: round(v, 1) for k, v in self._smooth_intents.items()}
 
     def __call__(self, snapshot: dict[str, Any]) -> dict[str, Any]:
         self.maybe_hot_reload()
