@@ -33,17 +33,24 @@ from src.training.dataset import ReplaySequenceDataset
 from src.training.hf_sync import download_latest_checkpoint, download_shard, list_shards, upload_folder_to_hf
 
 
-def resolve_shards(cfg: dict, cli_hf_repo: str | None) -> list[Path]:
+def resolve_shards(cfg: dict, cli_hf_repo: str | None, max_shards: int = 0) -> tuple[list[Path], list[str], str]:
+    """Returns (local_shards, remote_hf_shard_names, hf_repo).
+
+    Does NOT bulk-download thousands of shards before step 1 — remote shards are
+    streamed on-demand inside the training loop so training starts in seconds!
+    """
     local_dir = Path(cfg["data"]["shards_dir"])
     local = sorted(local_dir.glob("*.jsonl.zst")) if local_dir.exists() else []
     hf_repo = cli_hf_repo or cfg["data"].get("hf_dataset_repo") or os.environ.get("HF_DATASET_REPO", "")
-    if not local and hf_repo:
-        print(f"[data] pulling shard list from Hugging Face: {hf_repo}")
-        local_dir.mkdir(parents=True, exist_ok=True)
-        for rel in list_shards(hf_repo):
-            download_shard(hf_repo, rel, cache_dir=str(local_dir / ".hf_cache"))
-        local = sorted((local_dir / ".hf_cache").rglob("*.jsonl.zst"))
-    return local
+    if local:
+        return (local[:max_shards] if max_shards > 0 else local), [], hf_repo
+    if hf_repo:
+        remote = list_shards(hf_repo)
+        if max_shards > 0:
+            remote = remote[:max_shards]
+        print(f"[data] streaming {len(remote)} shard(s) on-demand from Hugging Face: {hf_repo} (no upfront bulk wait!)")
+        return [], remote, hf_repo
+    return [], [], hf_repo
 
 
 def move_obs(obs: dict[str, torch.Tensor], device: torch.device) -> dict[str, torch.Tensor]:
@@ -125,6 +132,8 @@ def main() -> int:
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--winning-only", action="store_true")
     ap.add_argument("--max-steps", type=int, default=0)
+    ap.add_argument("--max-shards", type=int, default=0, help="Optional cap on shards (0 = all)")
+    ap.add_argument("--stream-batch", type=int, default=20, help="Shards downloaded per rolling window when streaming from HF")
     args = ap.parse_args()
 
     cfg = load_config(args.config)
@@ -181,11 +190,12 @@ def main() -> int:
             cursor = loaded
             print(f"[ckpt] resumed at step={cursor.global_step} epoch={cursor.epoch} shard={cursor.shard_idx}")
 
-    shards = resolve_shards(cfg, hf_repo)
-    if not shards:
+    local_shards, remote_shards, hf_repo = resolve_shards(cfg, hf_repo, max_shards=args.max_shards)
+    if not local_shards and not remote_shards:
         print("[train] ERROR: no .jsonl.zst shards found locally or on HF Hub!", file=sys.stderr)
         return 1
-    print(f"[data] found {len(shards)} replay shard(s)")
+    total_shards = len(local_shards) + len(remote_shards)
+    print(f"[data] ready: {total_shards} replay shard(s) ({len(local_shards)} local, {len(remote_shards)} HF-streaming)")
 
     seq_len = int(cfg["training"]["tbptt_len"])
     micro_bs = int(cfg["training"]["micro_batch_size"])
@@ -194,6 +204,8 @@ def main() -> int:
     max_steps = args.max_steps if args.max_steps > 0 else int(cfg["training"]["max_steps"])
     grad_clip = float(cfg["training"]["grad_clip"])
     label_smooth = float(cfg["action_heads"]["label_smoothing"])
+    stream_batch = max(1, int(args.stream_batch))
+    cache_root = Path(cfg["data"]["shards_dir"]) / ".hf_cache"
 
     model.train()
     opt.zero_grad(set_to_none=True)
@@ -217,14 +229,25 @@ def main() -> int:
                 print(f"[ckpt] HF sync warning (kept locally): {exc}", file=sys.stderr)
 
     while cursor.global_step < max_steps and not ckpt_mgr.stop_requested:
+        if remote_shards:
+            start_i = cursor.shard_idx % len(remote_shards)
+            win = remote_shards[start_i : start_i + stream_batch]
+            cache_root.mkdir(parents=True, exist_ok=True)
+            print(f"[data] fetching window {start_i}..{start_i + len(win) - 1} ({len(win)} shards)")
+            active_shards = [download_shard(hf_repo, rel, cache_dir=str(cache_root)) for rel in win]
+            next_shard_idx = start_i + len(win)
+        else:
+            active_shards = local_shards[cursor.shard_idx % len(local_shards) :]
+            next_shard_idx = len(local_shards)
+
         ds = ReplaySequenceDataset(
-            shard_paths=shards,
+            shard_paths=active_shards,
             vocab=vocab,
             seq_len=seq_len,
             winning_only=args.winning_only,
             shuffle=True,
-            start_shard=cursor.shard_idx % max(1, len(shards)),
-            seed=int(cfg["seed"]) + cursor.epoch,
+            start_shard=0,
+            seed=int(cfg["seed"]) + cursor.epoch + cursor.shard_idx,
         )
         loader = DataLoader(ds, batch_size=micro_bs, num_workers=0, pin_memory=(device.type == "cuda"))
         for batch in loader:
@@ -266,9 +289,20 @@ def main() -> int:
             if cursor.global_step >= max_steps or ckpt_mgr.stop_requested:
                 break
 
+        if remote_shards:
+            # Remove processed shards from rolling cache so Colab/Kaggle disk stays tiny!
+            for p in active_shards:
+                try:
+                    p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
         if not ckpt_mgr.stop_requested and cursor.global_step < max_steps:
-            cursor.epoch += 1
-            cursor.shard_idx = 0
+            if next_shard_idx >= total_shards:
+                cursor.epoch += 1
+                cursor.shard_idx = 0
+            else:
+                cursor.shard_idx = next_shard_idx
 
     is_best = bool(last_metrics) and last_metrics.get("loss", float("inf")) < cursor.best_val_loss
     if is_best:
