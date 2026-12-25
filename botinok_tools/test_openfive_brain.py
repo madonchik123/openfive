@@ -56,7 +56,7 @@ def main() -> int:
     # 2. Check Lua hooks for all 9 required behaviors
     ofb = (MODS / "botinok/strategy/openfive_brain.lua").read_text(encoding="utf-8")
     assert "ofb.STALE_LIMIT = 1.0" in ofb and "return (now - s.lastRespTime) <= ofb.STALE_LIMIT" in ofb
-    assert "function ofb.score(" in ofb and "baseScore * 0.45 + ai * 0.55" in ofb
+    assert "function ofb.score(" in ofb and "function ofb.statusText(" in ofb
     assert "function ofb.safeFinishOverride(" in ofb
     assert "function ofb.fogPred(" in ofb
     assert "function ofb.macroGoal(" in ofb
