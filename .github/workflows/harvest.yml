@@ -85,6 +85,7 @@ jobs:
       - name: Fetch replay salts
         working-directory: dc_brain_bot/bot
         run: |
+          mkdir -p "$GITHUB_WORKSPACE/data/salts"
           npm ci --omit=dev
           node salts.js "$GITHUB_WORKSPACE/data/ids/batch.txt" "$GITHUB_WORKSPACE/data/salts/batch.jsonl" \
             --proxies --concurrency 12 --inflight 4 \
