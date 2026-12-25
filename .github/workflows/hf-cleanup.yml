@@ -1,0 +1,39 @@
+name: OpenFive HF Cleanup
+
+on:
+  workflow_dispatch:
+    inputs:
+      folder:
+        description: "Folder to delete in HF dataset repo (refuses shards/!)"
+        required: true
+        default: "tensors"
+
+jobs:
+  delete:
+    runs-on: ubuntu-latest
+    env:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      HF_DATASET_REPO: ${{ secrets.HF_DATASET_REPO }}
+    steps:
+      - name: Install huggingface_hub
+        run: pip install -q huggingface_hub
+
+      - name: Delete legacy folder from Hugging Face dataset
+        run: |
+          python -c "
+          import os, sys
+          from huggingface_hub import HfApi, list_repo_files
+          folder = '${{ inputs.folder }}'.strip('/')
+          if not folder or folder == 'shards' or folder.startswith('shards/'):
+              print('REFUSED: cannot delete shards/ source of truth!', file=sys.stderr)
+              sys.exit(1)
+          repo = os.environ['HF_DATASET_REPO']
+          api = HfApi(token=os.environ['HF_TOKEN'])
+          files = [f for f in list_repo_files(repo, repo_type='dataset') if f.startswith(folder + '/')]
+          print(f'Found {len(files)} file(s) under {folder}/ in {repo}')
+          if files:
+              api.delete_folder(path_in_repo=folder, repo_id=repo, repo_type='dataset', commit_message=f'cleanup legacy {folder}/ folder')
+              print(f'Deleted {folder}/ cleanly!')
+          else:
+              print('Nothing to delete.')
+          "
