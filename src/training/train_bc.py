@@ -405,6 +405,7 @@ def main() -> int:
             "batch_size": micro_bs,
             "num_workers": num_workers,
             "pin_memory": (device.type == "cuda"),
+            "drop_last": True,  # avoids odd tail batch crash with DataParallel LSTM hidden dim=1
         }
         if num_workers > 0:
             dl_kwargs["prefetch_factor"] = 2
