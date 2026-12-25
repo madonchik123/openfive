@@ -29,35 +29,70 @@ from src.common.config import config_hash, load_config
 from src.common.game_vocab import GameVocab
 from src.model.openfive import OpenFiveConfig, OpenFiveNet
 from src.training.checkpoint import CheckpointManager, DataCursor
-from src.training.dataset import ReplaySequenceDataset
+from src.training.dataset import ReplaySequenceDataset, TensorShardDataset
 from src.training.hf_sync import download_latest_checkpoint, download_shard, list_shards, upload_folder_to_hf
 
 
-def resolve_shards(cfg: dict, cli_hf_repo: str | None, max_shards: int = 0) -> tuple[list[Path], list[str], str]:
-    """Returns (local_shards, remote_hf_shard_names, hf_repo).
+# Inverse-frequency-inspired action weights so rare spells/items/neutral items/purchases
+# get strong gradients instead of being drowned out by MOVE_OFFSET clicks!
+ACTION_CLASS_WEIGHTS = torch.tensor([
+    1.0,  # 0: NOOP
+    1.0,  # 1: MOVE_OFFSET (very common)
+    1.5,  # 2: MOVE_GLOBAL (macro/jungle rotations)
+    1.2,  # 3: ATTACK_UNIT
+    2.0,  # 4: ATTACK_MOVE
+    3.0,  # 5: CAST_AB_NO_TARGET
+    3.5,  # 6: CAST_AB_TARGET
+    3.0,  # 7: CAST_AB_POINT
+    3.0,  # 8: USE_ITEM_NO_TARGET (BKB, Stick, Smoke, Neutrals)
+    4.0,  # 9: USE_ITEM_TARGET (Force, Glimmer, Hex, Neutrals)
+    3.5,  # 10: USE_ITEM_POINT (Blink, TP, Wards)
+    1.5,  # 11: STOP_HOLD
+    3.5,  # 12: PURCHASE_ITEM
+    3.5,  # 13: TRAIN_ABILITY
+], dtype=torch.float32)
 
-    Does NOT bulk-download thousands of shards before step 1 — remote shards are
-    streamed on-demand inside the training loop so training starts in seconds!
+
+def resolve_shards(cfg: dict, cli_hf_repo: str | None, max_shards: int = 0) -> tuple[list[Path], list[str], str, bool]:
+    """Returns (local_shards, remote_hf_shard_names, hf_repo, is_binary_npz).
+
+    Automatically prefers pre-packed binary `tensors/*.npz` (~200x faster load!)
+    whenever available on Hugging Face Hub.
     """
     local_dir = Path(cfg["data"]["shards_dir"])
+    local = sorted(local_dir.glob("*.npz")) if local_dir.exists() else []
+    if local:
+        return (local[:max_shards] if max_shards > 0 else local), [], "", True
     local = sorted(local_dir.glob("*.jsonl.zst")) if local_dir.exists() else []
     hf_repo = cli_hf_repo or cfg["data"].get("hf_dataset_repo") or os.environ.get("HF_DATASET_REPO", "")
     if local:
-        return (local[:max_shards] if max_shards > 0 else local), [], hf_repo
+        return (local[:max_shards] if max_shards > 0 else local), [], hf_repo, False
     if hf_repo:
+        remote_bin = list_shards(hf_repo, prefix="tensors/", suffix=".npz")
+        if remote_bin:
+            if max_shards > 0:
+                remote_bin = remote_bin[:max_shards]
+            print(f"[data] FAST MODE: streaming {len(remote_bin)} binary .npz tensor shard(s) from {hf_repo}!", flush=True)
+            return [], remote_bin, hf_repo, True
         remote = list_shards(hf_repo)
         if max_shards > 0:
             remote = remote[:max_shards]
-        print(f"[data] streaming {len(remote)} shard(s) on-demand from Hugging Face: {hf_repo} (no upfront bulk wait!)")
-        return [], remote, hf_repo
-    return [], [], hf_repo
+        print(f"[data] streaming {len(remote)} .jsonl.zst shard(s) on-demand from {hf_repo}", flush=True)
+        return [], remote, hf_repo, False
+    return [], [], hf_repo, False
 
 
 def move_obs(obs: dict[str, torch.Tensor], device: torch.device) -> dict[str, torch.Tensor]:
     return {k: v.to(device, non_blocking=True) for k, v in obs.items()}
 
 
-def compute_loss(out: dict[str, torch.Tensor], batch: dict[str, torch.Tensor], label_smooth: float = 0.02):
+def compute_loss(
+    out: dict[str, torch.Tensor],
+    batch: dict[str, torch.Tensor],
+    label_smooth: float = 0.02,
+    action_weights: torch.Tensor | None = None,
+    winning_only: bool = False,
+):
     y_act = batch["y_action"]
     y_tg = batch["y_target"]
     y_loc = batch["y_local"]
@@ -65,11 +100,16 @@ def compute_loss(out: dict[str, torch.Tensor], batch: dict[str, torch.Tensor], l
     y_buy = batch["y_buy"]
     y_win = batch["y_win"]
 
-    loss_act = F.cross_entropy(
+    # Win-weighted BC: learn from BOTH teams while up-weighting winning-team decisions
+    sample_w = torch.where(y_win > 0.5, 1.0, 0.35).reshape(-1)
+    ce_per = F.cross_entropy(
         out["action_type"].reshape(-1, out["action_type"].shape[-1]),
         y_act.reshape(-1),
+        weight=action_weights,
         label_smoothing=label_smooth,
+        reduction="none",
     )
+    loss_act = (ce_per * sample_w).sum() / sample_w.sum().clamp_min(1.0)
     loss_loc = F.cross_entropy(
         out["local_offset"].reshape(-1, out["local_offset"].shape[-1]),
         y_loc.reshape(-1),
@@ -80,7 +120,7 @@ def compute_loss(out: dict[str, torch.Tensor], batch: dict[str, torch.Tensor], l
     )
     loss_win = F.binary_cross_entropy_with_logits(out["win_prob"], y_win)
 
-    loss = loss_act + 0.5 * loss_loc + 0.25 * loss_glob + 0.2 * loss_win
+    loss = loss_act + 0.5 * loss_loc + 0.25 * loss_glob + (0.0 if winning_only else 0.25 * loss_win)
 
     y_ab = batch.get("y_ab_slot")
     if y_ab is not None and (y_ab >= 0).any():
@@ -190,12 +230,13 @@ def main() -> int:
             cursor = loaded
             print(f"[ckpt] resumed at step={cursor.global_step} epoch={cursor.epoch} shard={cursor.shard_idx}")
 
-    local_shards, remote_shards, hf_repo = resolve_shards(cfg, hf_repo, max_shards=args.max_shards)
+    local_shards, remote_shards, hf_repo, is_bin = resolve_shards(cfg, hf_repo, max_shards=args.max_shards)
     if not local_shards and not remote_shards:
-        print("[train] ERROR: no .jsonl.zst shards found locally or on HF Hub!", file=sys.stderr)
+        print("[train] ERROR: no shards found locally or on HF Hub!", file=sys.stderr)
         return 1
     total_shards = len(local_shards) + len(remote_shards)
-    print(f"[data] ready: {total_shards} replay shard(s) ({len(local_shards)} local, {len(remote_shards)} HF-streaming)")
+    print(f"[data] ready: {total_shards} shard(s) ({'binary .npz' if is_bin else 'jsonl.zst'})", flush=True)
+    action_weights = ACTION_CLASS_WEIGHTS.to(device)
 
     seq_len = int(cfg["training"]["tbptt_len"])
     micro_bs = int(cfg["training"]["micro_batch_size"])
@@ -244,15 +285,24 @@ def main() -> int:
             active_shards = local_shards[cursor.shard_idx % len(local_shards) :]
             next_shard_idx = len(local_shards)
 
-        ds = ReplaySequenceDataset(
-            shard_paths=active_shards,
-            vocab=vocab,
-            seq_len=seq_len,
-            winning_only=args.winning_only,
-            shuffle=True,
-            start_shard=0,
-            seed=int(cfg["seed"]) + cursor.epoch + cursor.shard_idx,
-        )
+        if is_bin:
+            ds = TensorShardDataset(
+                shard_paths=active_shards,
+                winning_only=args.winning_only,
+                shuffle=True,
+                start_shard=0,
+                seed=int(cfg["seed"]) + cursor.epoch + cursor.shard_idx,
+            )
+        else:
+            ds = ReplaySequenceDataset(
+                shard_paths=active_shards,
+                vocab=vocab,
+                seq_len=seq_len,
+                winning_only=args.winning_only,
+                shuffle=True,
+                start_shard=0,
+                seed=int(cfg["seed"]) + cursor.epoch + cursor.shard_idx,
+            )
         num_workers = int(cfg["runtime"].get("num_workers", 0)) if len(active_shards) >= 2 else 0
         dl_kwargs = {
             "batch_size": micro_bs,
@@ -268,7 +318,12 @@ def main() -> int:
 
             with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
                 out, _ = model(obs)
-                loss, last_metrics = compute_loss(out, b_t, label_smooth=label_smooth)
+                loss, last_metrics = compute_loss(
+                    out, b_t,
+                    label_smooth=label_smooth,
+                    action_weights=action_weights,
+                    winning_only=args.winning_only,
+                )
                 scaled_loss = loss / grad_accum
 
             scaler.scale(scaled_loss).backward()

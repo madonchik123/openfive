@@ -431,6 +431,75 @@ def load_shard_records(path: Path, vocab: GameVocab, winning_only: bool = False)
     return list(iter_shard_samples(path, vocab, winning_only=winning_only))
 
 
+class TensorShardDataset(IterableDataset):
+    """Ultra-fast binary `.npz` shard loader (~0.1s/shard vs ~33s/shard for JSONL!)."""
+
+    def __init__(
+        self,
+        shard_paths: list[Path],
+        winning_only: bool = False,
+        shuffle: bool = True,
+        start_shard: int = 0,
+        seed: int = 42,
+    ):
+        super().__init__()
+        self.shard_paths = list(shard_paths)
+        self.winning_only = winning_only
+        self.shuffle = shuffle
+        self.start_shard = start_shard
+        self.seed = seed
+
+    def __iter__(self) -> Iterator[dict[str, object]]:
+        rng = random.Random(self.seed)
+        paths = self.shard_paths[self.start_shard:]
+        if self.shuffle:
+            paths = list(paths)
+            rng.shuffle(paths)
+
+        obs_keys = (
+            "hero_ids", "hero_scalars", "hero_mask",
+            "hero_ab_ids", "hero_ab_dyn", "hero_ab_mask",
+            "hero_item_ids", "hero_item_dyn", "hero_item_mask",
+            "unit_kinds", "unit_scalars", "unit_mask",
+            "global_scalars", "minimap",
+        )
+        for p in paths:
+            t0 = time.monotonic()
+            try:
+                data = np.load(p)
+                y_win_all = data["y_win"]
+                n_seq = len(y_win_all)
+                idxs = list(range(n_seq))
+                if self.shuffle:
+                    rng.shuffle(idxs)
+                loaded_obs = {}
+                for k in obs_keys:
+                    arr = data[k]
+                    if arr.dtype == np.float16:
+                        loaded_obs[k] = arr.astype(np.float32)
+                    elif arr.dtype == np.int16:
+                        loaded_obs[k] = arr.astype(np.int64)
+                    else:
+                        loaded_obs[k] = arr
+                lbls = {
+                    k: data[k].astype(np.int64)
+                    for k in ("y_action", "y_ab_slot", "y_item_slot", "y_target", "y_local", "y_global", "y_buy")
+                }
+                lbls["y_win"] = y_win_all.astype(np.float32)
+                emitted = 0
+                for i in idxs:
+                    if self.winning_only and lbls["y_win"][i].mean() < 0.5:
+                        continue
+                    yield {
+                        "obs": {k: torch.from_numpy(loaded_obs[k][i]) for k in obs_keys},
+                        **{k: torch.from_numpy(lbls[k][i]) for k in lbls},
+                    }
+                    emitted += 1
+                print(f"[data-bin] {p.name}: {emitted} seqs in {time.monotonic() - t0:.2f}s", flush=True)
+            except Exception as exc:
+                print(f"[data-bin] skipping {p.name}: {exc}", flush=True)
+
+
 class ReplaySequenceDataset(IterableDataset):
     """True streaming sequence dataset — yields T-step sequences immediately as shards parse."""
 
