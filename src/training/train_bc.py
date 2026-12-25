@@ -39,21 +39,23 @@ from src.training.hf_sync import download_latest_checkpoint, download_shard, lis
 from src.training.surgery import transfer_weights
 
 
+# Gentle inverse-frequency weights so rare spells/items are learned cleanly without
+# dominating MOVE_OFFSET or skewing BOTinok's intent_scores toward over-aggression!
 ACTION_CLASS_WEIGHTS = torch.tensor([
     1.0,  # 0: NOOP
     1.0,  # 1: MOVE_OFFSET
-    1.5,  # 2: MOVE_GLOBAL
-    1.2,  # 3: ATTACK_UNIT
-    2.0,  # 4: ATTACK_MOVE
-    3.0,  # 5: CAST_AB_NO_TARGET
-    3.5,  # 6: CAST_AB_TARGET
-    3.5,  # 7: CAST_AB_POINT (Spark Wraith, Hook, Arrow, Chrono!)
-    3.0,  # 8: USE_ITEM_NO_TARGET (BKB, Stick, Smoke, Neutrals)
-    4.0,  # 9: USE_ITEM_TARGET (Force, Glimmer, Hex, Neutrals)
-    4.0,  # 10: USE_ITEM_POINT (Blink, TP, Wards)
-    1.5,  # 11: STOP_HOLD
-    3.5,  # 12: PURCHASE_ITEM
-    3.5,  # 13: TRAIN_ABILITY
+    1.2,  # 2: MOVE_GLOBAL
+    1.1,  # 3: ATTACK_UNIT
+    1.4,  # 4: ATTACK_MOVE
+    1.5,  # 5: CAST_AB_NO_TARGET
+    1.7,  # 6: CAST_AB_TARGET
+    1.7,  # 7: CAST_AB_POINT (Spark Wraith, Hook, Arrow, Chrono!)
+    1.5,  # 8: USE_ITEM_NO_TARGET (BKB, Stick, Smoke, Neutrals)
+    1.8,  # 9: USE_ITEM_TARGET (Force, Glimmer, Hex, Neutrals)
+    1.8,  # 10: USE_ITEM_POINT (Blink, TP, Wards)
+    1.2,  # 11: STOP_HOLD
+    1.6,  # 12: PURCHASE_ITEM
+    1.6,  # 13: TRAIN_ABILITY
 ], dtype=torch.float32)
 
 

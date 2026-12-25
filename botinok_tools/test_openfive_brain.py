@@ -80,9 +80,13 @@ def main() -> int:
     assert "0.18" in entry, "Missing doomed Tier-1 tower defense penalty!"
 
     spacing = (MODS / "botinok/map/lane_spacing.lua").read_text(encoding="utf-8")
-    assert "local arrival <const> = 65" in spacing
+    assert "local arrival <const> = 45" in spacing
     assert "openfiveBrain.moveOffset" in spacing
     assert "math.sin(ctx.now * 1.15)" in spacing
+    assert "creepLow" in spacing
+
+    win_m = (MODS / "botinok/strategy/win_model.lua").read_text(encoding="utf-8")
+    assert "openfiveBrain.winProb" in win_m
 
     farm = (MODS / "botinok/map/map_farm.lua").read_text(encoding="utf-8")
     assert "macroGoalBonus" in farm and "openfiveBrain.macroGoal" in farm
