@@ -87,10 +87,21 @@ jobs:
         run: |
           mkdir -p "$GITHUB_WORKSPACE/data/salts"
           npm ci --omit=dev
-          node salts.js "$GITHUB_WORKSPACE/data/ids/batch.txt" "$GITHUB_WORKSPACE/data/salts/batch.jsonl" \
-            --proxies --concurrency 12 --inflight 4 \
-            --account-daily 100 --ip-daily 500 --accounts-per-ip 4 \
-            --minutes 60
+          # 1) Try OpenDota API across our 10 rotating proxies first (0 Steam account risk, ~20k-30k/day polite pool)
+          python "$GITHUB_WORKSPACE/collector/fetch_salts_opendota.py" \
+            --ids "$GITHUB_WORKSPACE/data/ids/batch.txt" \
+            --out "$GITHUB_WORKSPACE/data/salts/batch.jsonl" \
+            --deferred-out "$GITHUB_WORKSPACE/data/salts/deferred_od.txt" \
+            --per-ip-daily 2000 --rpm 40 --no-refresh || true
+          # 2) For any matches OpenDota didn't have salts for yet, fall back to Steam GC accounts
+          if [ -s "$GITHUB_WORKSPACE/data/salts/deferred_od.txt" ]; then
+            echo "Filling remaining salts via Steam GC accounts..."
+            node salts.js "$GITHUB_WORKSPACE/data/salts/deferred_od.txt" "$GITHUB_WORKSPACE/data/salts/batch.jsonl" \
+              --proxies --concurrency 12 --inflight 4 \
+              --account-daily 100 --ip-daily 500 --accounts-per-ip 4 \
+              --minutes 60 \
+              --deferred-out "$GITHUB_WORKSPACE/data/salts/deferred_gc.txt" || true
+          fi
 
       - name: Split salts into 4 shards
         run: |

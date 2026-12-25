@@ -30,21 +30,37 @@ def main() -> int:
     ap.add_argument("--no-refresh", action="store_true")
     ap.add_argument("--force-refresh", action="store_true")
     ap.add_argument("--no-canary", action="store_true")
+    ap.add_argument("--fallback-opendota", action="store_true", help="Fallback to OpenDota API via proxies for unresolved IDs")
+    ap.add_argument("--prefer-opendota", action="store_true", help="Query OpenDota via proxies FIRST (zero Steam account usage), then GC for gaps")
     args = ap.parse_args()
 
     if not args.no_refresh:
         refresh(force=args.force_refresh)
 
-    ids_path = str(Path(args.ids).resolve())
+    ids_path = Path(args.ids).resolve()
     out_path = Path(args.out).resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     Path(args.state).resolve().parent.mkdir(parents=True, exist_ok=True)
     Path(args.health).resolve().parent.mkdir(parents=True, exist_ok=True)
+    deferred_path = out_path.with_suffix(".deferred.txt")
+
+    if args.prefer_opendota:
+        od_cmd = [
+            sys.executable, str(ROOT / "collector" / "fetch_salts_opendota.py"),
+            "--ids", str(ids_path),
+            "--out", str(out_path),
+            "--deferred-out", str(deferred_path),
+            "--no-refresh",
+        ]
+        subprocess.run(od_cmd)
+        if not deferred_path.exists() or not deferred_path.read_text(encoding="utf-8").strip():
+            return 0
+        ids_path = deferred_path
 
     cmd = [
         "node",
         str(DC_BRAIN_BOT / "salts.js"),
-        ids_path,
+        str(ids_path),
         str(out_path),
         "--state", str(Path(args.state).resolve()),
         "--health", str(Path(args.health).resolve()),
@@ -55,12 +71,23 @@ def main() -> int:
         "--ip-daily", str(args.ip_daily),
         "--accounts-per-ip", str(args.accounts_per_ip),
         "--minutes", str(args.minutes),
-        "--deferred-out", str(out_path.with_suffix(".deferred.txt")),
+        "--deferred-out", str(deferred_path),
     ]
     if args.no_canary:
         cmd.append("--no-canary")
 
     res = subprocess.run(cmd, cwd=str(DC_BRAIN_BOT))
+    if args.fallback_opendota and deferred_path.exists() and deferred_path.read_text(encoding="utf-8").strip():
+        print("[fetch_salts] Steam GC left deferred matches; falling back to OpenDota via proxies...")
+        od_cmd = [
+            sys.executable, str(ROOT / "collector" / "fetch_salts_opendota.py"),
+            "--ids", str(deferred_path),
+            "--out", str(out_path),
+            "--deferred-out", str(out_path.with_suffix(".unresolved.txt")),
+            "--no-refresh",
+            "--append",
+        ]
+        subprocess.run(od_cmd)
     return res.returncode
 
 
