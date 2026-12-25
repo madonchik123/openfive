@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -21,7 +22,9 @@ ROOT = Path(__file__).resolve().parents[2]
 RECORD_PATH = ROOT / "runs" / "live_records.jsonl"
 
 
-def make_handler(policy_fn: Callable[[dict[str, Any]], dict[str, Any]]):
+def make_handler(policy_fn: Callable[[dict[str, Any]], dict[str, Any]], lock: threading.Lock | None = None):
+    policy_lock = lock or threading.Lock()
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args) -> None:
             return
@@ -49,7 +52,8 @@ def make_handler(policy_fn: Callable[[dict[str, Any]], dict[str, Any]]):
             payload = self._read_json()
             if self.path == "/step":
                 t0 = time.perf_counter()
-                action = policy_fn(payload)
+                with policy_lock:
+                    action = policy_fn(payload)
                 action["tick"] = payload.get("tick", 0)
                 action["latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
                 self._send_json(200, action)
@@ -73,10 +77,39 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=17555)
+    ap.add_argument("--ckpt", default="", help="Optional path to trained model.pt")
+    ap.add_argument("--config", default=str(ROOT / "configs" / "colab_t4.yaml"))
+    ap.add_argument("--device", default="cuda")
+    ap.add_argument("--ipc-dir", default="", help="Optional disk IPC dir to watch alongside HTTP")
+    ap.add_argument("--poll-ms", type=float, default=5.0)
     args = ap.parse_args()
 
-    srv = ThreadingHTTPServer((args.host, args.port), make_handler(noop_policy))
-    print(f"[openfive-server] listening on http://{args.host}:{args.port}")
+    policy_fn: Callable[[dict[str, Any]], dict[str, Any]] = noop_policy
+    if args.ckpt:
+        from src.inference.live_policy import LivePolicy
+        policy_fn = LivePolicy(Path(args.ckpt), Path(args.config), ROOT, device_str=args.device)
+
+    policy_lock = threading.Lock()
+    if args.ipc_dir:
+        from src.inference.file_ipc import run_loop
+        ipc_dir = Path(args.ipc_dir)
+        if not ipc_dir.exists():
+            raise FileNotFoundError(f"IPC directory does not exist: {ipc_dir}")
+
+        def locked_policy(obs: dict[str, Any]) -> dict[str, Any]:
+            with policy_lock:
+                return policy_fn(obs)
+
+        t = threading.Thread(
+            target=run_loop,
+            args=(ipc_dir, locked_policy),
+            kwargs={"poll_sec": args.poll_ms / 1000.0},
+            daemon=True,
+        )
+        t.start()
+
+    srv = ThreadingHTTPServer((args.host, args.port), make_handler(policy_fn, policy_lock))
+    print(f"[openfive-server] listening on http://{args.host}:{args.port} (HTTP default + optional Disk IPC)", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
