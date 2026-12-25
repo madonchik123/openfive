@@ -121,12 +121,21 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--ipc-dir", required=True, help="Path returned by Engine.GetCheatDirectory()")
     ap.add_argument("--poll-ms", type=float, default=2.0)
+    ap.add_argument("--ckpt", default="", help="Optional path to trained model.pt")
+    ap.add_argument("--config", default=str(ROOT / "configs" / "colab_t4.yaml"))
+    ap.add_argument("--device", default="cuda")
     args = ap.parse_args()
     ipc_dir = Path(args.ipc_dir)
     if not ipc_dir.exists():
         raise FileNotFoundError(f"IPC directory does not exist: {ipc_dir}")
+
+    policy_fn: Callable[[dict[str, Any]], dict[str, Any]] = noop_policy
+    if args.ckpt:
+        from src.inference.live_policy import LivePolicy
+        policy_fn = LivePolicy(Path(args.ckpt), Path(args.config), ROOT, device_str=args.device)
+
     try:
-        run_loop(ipc_dir, noop_policy, poll_sec=args.poll_ms / 1000.0)
+        run_loop(ipc_dir, policy_fn, poll_sec=args.poll_ms / 1000.0)
     except KeyboardInterrupt:
         drain_records(ipc_dir, force=True)
         print("\n[file-ipc] stopped cleanly")
