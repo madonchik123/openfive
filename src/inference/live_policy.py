@@ -527,22 +527,24 @@ class LivePolicy:
         tg_slot = int(out["target_unit"][0, 0].argmax().item())
         tg_id = slot_to_ent_id.get(tg_slot)
 
-        # Fog-of-war enemy intercept predictions (v3 uses neural delta; v2 falls back to velocity extrapolation)
+        # Fog-of-war enemy intercept predictions:
+        # Use exact facing-direction * move_speed * dt extrapolation while checkpoint fog head is still early!
         fog_preds: list[dict[str, Any]] = []
-        deltas = out["enemy_fog_delta"][0, 0].cpu().numpy() if (self.is_v3_ckpt and "enemy_fog_delta" in out) else None
         for eslot, eh, lx, ly, dt_f in fogged_enemies:
             if not (0 <= eslot < NUM_ENEMY_SLOTS):
                 continue
-            if deltas is not None:
-                px = lx + float(deltas[eslot, 0]) * LOCAL_RADIUS
-                py = ly + float(deltas[eslot, 1]) * LOCAL_RADIUS
-            else:
-                # Smooth velocity extrapolation fallback when running legacy v2 ckpt
-                evx = float(eh.get("vx", 0.0))
-                evy = float(eh.get("vy", 0.0))
-                lead = min(dt_f, 4.0)
+            yaw_rad = math.radians(float(eh.get("yaw", 0.0)))
+            spd = max(0.0, float(eh.get("move_speed", 310.0)))
+            evx = float(eh.get("vx", 0.0))
+            evy = float(eh.get("vy", 0.0))
+            lead = min(dt_f, 6.0)
+            if math.hypot(evx, evy) >= 40.0:
                 px = lx + evx * lead
                 py = ly + evy * lead
+            else:
+                # Project along last-seen facing direction at hero's actual move speed
+                px = lx + math.cos(yaw_rad) * spd * lead
+                py = ly + math.sin(yaw_rad) * spd * lead
             conf = math.exp(-dt_f / 6.0)
             short = str(eh.get("name", "enemy")).replace("npc_dota_hero_", "")
             fog_preds.append({
