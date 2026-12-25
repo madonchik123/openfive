@@ -48,7 +48,7 @@ def test_grid_round_trip() -> None:
 
 
 def test_v3_forward_backward() -> OpenFiveNet:
-    cfg = load_config(ROOT / "configs" / "colab_t4_v3.yaml")
+    cfg = load_config(ROOT / "configs" / "colab_t4.yaml")
     vocab = GameVocab.load(ROOT / "data" / "mappings" / "vocab_v1.npz")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     m_cfg = OpenFiveConfig(
@@ -119,7 +119,7 @@ def test_live_policy_dormant_fog() -> None:
     if not v2_ckpt.exists():
         print("[SKIP] 4. No local ckpt found for LivePolicy test")
         return
-    policy = LivePolicy(v2_ckpt, ROOT / "configs" / "colab_t4_v3.yaml", ROOT, device_str="cuda")
+    policy = LivePolicy(v2_ckpt, ROOT / "configs" / "colab_t4.yaml", ROOT, device_str="cuda")
     # Force v3 flag check with dummy fresh v3 model to verify fog_preds output path
     policy.is_v3_ckpt = True
     snap = {

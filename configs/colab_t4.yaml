@@ -3,9 +3,9 @@ extends: base.yaml
 runtime:
   env: colab_t4
   device: cuda
-  precision: fp16           # T4 lacks native bf16 tensor cores
+  precision: fp16
   compile: false
-  num_workers: 0            # true streaming generator avoids Colab 2-vCPU fork stalls
+  num_workers: 0
   pin_memory: true
 
 data:
@@ -13,20 +13,25 @@ data:
   hf_dataset_repo: "madonchik123/openfive-replays"
 
 model:
-  preset: small             # ~16M params: much smarter matchup/ability/item/macro reasoning on T4 15 GB
+  preset: small
   entity_emb_dim: 96
   set_hidden_dim: 192
+  attn_layers: 2
+  attn_heads: 4
   core_hidden_dim: 1024
   core_layers: 1
 
 training:
   micro_batch_size: 128
-  grad_accum_steps: 2       # effective batch = 256 sequences x 16 steps = 4,096 timesteps
+  grad_accum_steps: 2       # effective batch = 256 hero-seqs x 16 steps = 4,096 timesteps
+  lr: 3.0e-4
+  warmup_steps: 400
+  max_steps: 100000
   activation_checkpointing: false
 
 checkpoint:
   dir: /content/drive/MyDrive/openfive/checkpoints
-  save_every_steps: 200     # frequent atomic saves to Google Drive for Colab safety
+  save_every_steps: 200
   keep_last_full: 2
   sync_backend: gdrive
   sync_target: /content/drive/MyDrive/openfive/checkpoints

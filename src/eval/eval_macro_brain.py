@@ -8,7 +8,7 @@ Measures on real pro/Immortal replay sequences (with simulated Fog of War):
   - Steady-state RTX 3060 inference latency (ms/tick)
 
 Usage:
-    python -m src.eval.eval_macro_brain --ckpt checkpoints/colab_v2_small_2k/model.pt --config configs/colab_t4_v3.yaml --max-seqs 12
+    python -m src.eval.eval_macro_brain --ckpt checkpoints/colab_v2_small_2k/model.pt --config configs/colab_t4.yaml --max-seqs 12
 """
 from __future__ import annotations
 
@@ -41,7 +41,7 @@ from src.training.hf_sync import download_shard, list_shards
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--ckpt", required=True)
-    ap.add_argument("--config", default=str(ROOT / "configs" / "colab_t4_v3.yaml"))
+    ap.add_argument("--config", default=str(ROOT / "configs" / "colab_t4.yaml"))
     ap.add_argument("--shard", default=None, help="Local .jsonl.zst replay shard (auto-fetches 1 from HF if omitted)")
     ap.add_argument("--hf-repo", default="madonchik123/openfive-replays")
     ap.add_argument("--max-seqs", type=int, default=16)

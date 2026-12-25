@@ -75,7 +75,7 @@ def make_snapshot(
 
 def main() -> int:
     ckpt = ROOT / "checkpoints" / "colab_v2_small_2k" / "model.pt"
-    cfg = ROOT / "configs" / "colab_t4_v3.yaml"
+    cfg = ROOT / "configs" / "colab_t4.yaml"
     if not ckpt.exists():
         print(f"[SKIP] checkpoint not found: {ckpt}")
         return 0
