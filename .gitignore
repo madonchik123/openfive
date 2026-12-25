@@ -50,3 +50,7 @@ parser/target/
 .ipynb_checkpoints/
 .DS_Store
 Thumbs.db
+
+# Generated/local BOTinok bundles (keep botinok_tools/ scripts only)
+BOTinok*.lua
+botinok_unbundled/

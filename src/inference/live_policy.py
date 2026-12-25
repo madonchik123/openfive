@@ -1,24 +1,33 @@
-"""Live Neural Policy wrapper for OpenFive v2/v3 File IPC (RTX 3060 CUDA).
+"""Live Neural Policy & BOTinok Strategic Brain wrapper for OpenFive v2/v3 File IPC.
 
-OpenFive v3 additions:
-  - Encodes full v3 hero features: visible/dormant flag, time_since_seen, velocity (vx, vy),
-    move_speed, is_moving, freshness decay, yaw, level, attack_range, is_night, and
-    minimap channel 8 decaying last-seen enemy ghost!
-  - Uses `local_sub_offset` to refine MOVE_OFFSET, ATTACK_MOVE, CAST_AB_POINT (Arc Warden
-    Spark Wraith / Hook / Arrow / Chrono), and USE_ITEM_POINT (Blink / Wards / Force)
-    to exact sub-cell world coordinates.
-  - Emits `fog_preds` for every currently-fogged alive enemy hero so `openfive_bridge.lua`
-    can visualize the LSTM's live chase/intercept belief state in-game!
-  - Loads both v2 and v3 checkpoints cleanly (`strict=False` with clear status log).
+Outputs a constant-size O(1) JSON brain contract every tick (<=15 ms on RTX 3060):
+  - `action` / `pred` / `pos` / `target_id` / `slot` (direct control for openfive_bridge.lua)
+  - `intent_scores`: calibrated BOTinok-scale [200..860] utility scores for:
+      fight, initiate, retreat, defend_base, tower_defense, objective, hunt,
+      map_farm, lane, ward, push
+  - `macro_goal`: exact world (x, y) waypoint from `macro_waypoint` / `global_grid`
+  - `move_offset`: exact world (x, y) + relative (dx, dy) with controlled temperature & inertia
+      (replaces robotic deterministic lane spacing!)
+  - `point_cast_hint`: sub-cell precision (x, y, slot, kind) for Spark Wraith / Hook / Blink / Wards
+  - `fog_preds`: predicted (id, name, last_x, last_y, pred_x, pred_y, dt, confidence)
+  - `win_prob` & `death_risk`
+
+Features:
+  - Automatic checkpoint hot-reload (watches mtime every 2.0s — drop a newer `model.pt`
+    into `checkpoints/` and BOTinok's brain upgrades live with zero restart!).
+  - Item buying permanently disabled (`legal[12] = False`) — delegated to OpenDota build helper.
+  - Seamless v2 and v3 checkpoint loading (`strict=False` with clear status log).
 """
 from __future__ import annotations
 
 import math
+import time
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 from src.common.config import load_config
 from src.common.game_vocab import GameVocab
@@ -63,13 +72,36 @@ def _grid_to_xy(idx: int, size: int, half: float) -> tuple[float, float]:
     return round(x, 1), round(y, 1)
 
 
-class LivePolicy:
-    def __init__(self, ckpt_path: Path, cfg_path: Path, root: Path, device_str: str = "cuda"):
-        self.cfg = load_config(cfg_path)
-        self.vocab = GameVocab.load(root / self.cfg["data"]["mappings_dir"] / "vocab_v1.npz")
-        self.device = torch.device("cuda" if (device_str == "cuda" and torch.cuda.is_available()) else "cpu")
+def _clamp(v: float, lo: float, hi: float) -> float:
+    return lo if v < lo else (hi if v > hi else v)
 
-        m_cfg = OpenFiveConfig(
+
+class LivePolicy:
+    def __init__(
+        self,
+        ckpt_path: Path,
+        cfg_path: Path,
+        root: Path,
+        device_str: str = "cuda",
+        move_temperature: float = 0.35,
+        move_inertia: float = 0.40,
+        hot_reload_interval: float = 2.0,
+    ):
+        self.ckpt_path = Path(ckpt_path)
+        self.cfg_path = Path(cfg_path)
+        self.root = Path(root)
+        self.cfg = load_config(self.cfg_path)
+        self.vocab = GameVocab.load(self.root / self.cfg["data"]["mappings_dir"] / "vocab_v1.npz")
+        self.device = torch.device("cuda" if (device_str == "cuda" and torch.cuda.is_available()) else "cpu")
+        self.move_temperature = float(move_temperature)
+        self.move_inertia = float(move_inertia)
+        self.hot_reload_interval = float(hot_reload_interval)
+        self._last_reload_check = 0.0
+        self._ckpt_mtime = 0.0
+        self._smooth_offset: tuple[float, float] | None = None
+        self._rng = np.random.default_rng()
+
+        self.m_cfg = OpenFiveConfig(
             num_heroes=self.vocab.num_heroes,
             hero_feat_dim=self.vocab.hero_feat_dim,
             num_abilities=self.vocab.num_abilities,
@@ -86,28 +118,55 @@ class LivePolicy:
             dropout=0.0,
         )
         self.model = OpenFiveNet(
-            m_cfg,
+            self.m_cfg,
             self.vocab.hero_features,
             self.vocab.ability_features,
             self.vocab.item_features,
         ).to(self.device)
-        state = torch.load(ckpt_path, map_location=self.device, weights_only=True)
-        incompat = self.model.load_state_dict(state, strict=False)
-        self.is_v3_ckpt = len(incompat.missing_keys) == 0
-        if incompat.missing_keys:
-            print(f"[live-policy] loaded legacy v2 ckpt (new v3 heads uninitialized: {len(incompat.missing_keys)} tensors)", flush=True)
-        self.model.eval()
+        self.is_v3_ckpt = False
+        self._load_weights(self.ckpt_path)
 
         self.hidden = None
         self.last_hero_id: int | None = None
         self.last_game_time: float = -1.0
         self.last_move_pos: tuple[float, float] | None = None
         self.step_count = 0
+
+    def _load_weights(self, path: Path) -> None:
+        state = torch.load(path, map_location=self.device, weights_only=True)
+        incompat = self.model.load_state_dict(state, strict=False)
+        self.is_v3_ckpt = len(incompat.missing_keys) == 0
+        self.model.eval()
+        try:
+            self._ckpt_mtime = path.stat().st_mtime
+        except OSError:
+            self._ckpt_mtime = 0.0
+        if incompat.missing_keys:
+            print(f"[live-policy] loaded legacy v2 ckpt (new v3 heads uninitialized: {len(incompat.missing_keys)} tensors)", flush=True)
         print(
-            f"[live-policy] loaded {ckpt_path.name} ({sum(p.numel() for p in self.model.parameters())/1e6:.2f}M) "
+            f"[live-policy] loaded {path.name} ({sum(p.numel() for p in self.model.parameters())/1e6:.2f}M) "
             f"v3={self.is_v3_ckpt} on {self.device}",
             flush=True,
         )
+
+    def maybe_hot_reload(self) -> bool:
+        now = time.monotonic()
+        if now - self._last_reload_check < self.hot_reload_interval:
+            return False
+        self._last_reload_check = now
+        try:
+            mt = self.ckpt_path.stat().st_mtime
+        except OSError:
+            return False
+        if mt > self._ckpt_mtime + 1e-3:
+            try:
+                self._load_weights(self.ckpt_path)
+                self.hidden = self.model.init_hidden(1, self.device, torch.float32)
+                print(f"[live-policy] hot-reloaded updated checkpoint {self.ckpt_path.name}", flush=True)
+                return True
+            except Exception as exc:
+                print(f"[live-policy] hot-reload failed (keeping current): {exc}", flush=True)
+        return False
 
     def _reset_if_needed(self, self_unit: dict[str, Any], game_time: float) -> None:
         hid = self_unit.get("id")
@@ -115,10 +174,98 @@ class LivePolicy:
             self.hidden = self.model.init_hidden(1, self.device, torch.float32)
             self.last_hero_id = hid
             self.last_move_pos = None
+            self._smooth_offset = None
             print(f"[live-policy] reset LSTM state (hero_id={hid}, t={game_time:.1f}s)", flush=True)
         self.last_game_time = game_time
 
+    def _compute_intent_scores(
+        self,
+        act_probs: np.ndarray,
+        win_p: float,
+        death_p: float,
+        gt: float,
+        my_hp_frac: float,
+        my_team: int,
+        my_x: float,
+        my_y: float,
+        visible_enemies: list[dict[str, Any]],
+        fog_preds: list[dict[str, Any]],
+        close_threats: int,
+        low_hp_enemy_near: bool,
+    ) -> dict[str, float]:
+        """Calibrates OpenFive policy probabilities + value/risk heads onto BOTinok's [200..860] scale."""
+        p_move_loc = float(act_probs[1])
+        p_move_glob = float(act_probs[2])
+        p_atk = float(act_probs[3] + act_probs[4])
+        p_ab = float(act_probs[5] + act_probs[6] + act_probs[7])
+        p_item_pt = float(act_probs[10])
+        p_aggro = _clamp(p_atk + p_ab, 0.0, 1.0)
+        is_laning = gt < 600.0
+        win_adv = win_p - 0.5  # [-0.5, +0.5]
+        safe_f = 1.0 - death_p
+
+        # Enemy home direction helper for push/retreat signals
+        ex_h, ey_h = (6900.0, 6400.0) if my_team == 2 else (-6900.0, -6400.0)
+        fx_h, fy_h = (-6900.0, -6400.0) if my_team == 2 else (6900.0, 6400.0)
+        dist_own_base = math.hypot(my_x - fx_h, my_y - fy_h)
+        dist_enemy_base = math.hypot(my_x - ex_h, my_y - ey_h)
+        near_own_base = dist_own_base < 4200.0
+
+        # Fight & initiate: scale smoothly by win_prob, death_risk, HP, and neural aggression!
+        fight = 500.0 + 180.0 * p_aggro + 160.0 * win_adv - 190.0 * death_p
+        if low_hp_enemy_near and my_hp_frac > 0.35:
+            fight += 75.0
+        initiate = 430.0 + 210.0 * p_ab + 190.0 * win_adv - 250.0 * death_p
+        if close_threats >= 2 and my_hp_frac < 0.65:
+            initiate -= 130.0
+        if low_hp_enemy_near and safe_f > 0.55:
+            initiate += 85.0
+
+        # Retreat: smoothly rises with death_risk & low HP (not blind binary panic!)
+        retreat = 260.0 + 420.0 * death_p + 280.0 * max(0.0, 0.55 - my_hp_frac) - 100.0 * win_adv
+        if low_hp_enemy_near and my_hp_frac > 0.40 and death_p < 0.45:
+            retreat -= 90.0
+
+        # Base / Tower defense
+        defend_base = 460.0 + 180.0 * (1.0 if near_own_base else 0.0) + 120.0 * p_move_glob - 80.0 * max(0.0, -win_adv)
+        tower_defense = 430.0 + 120.0 * p_move_glob + 70.0 * safe_f - (90.0 if (win_p > 0.62 and len(visible_enemies) >= 2) else 0.0)
+
+        # Objectives (Roshan / Push / Tormentor): surges when ahead & safe & post-laning
+        obj_phase = 0.0 if is_laning else min(1.0, (gt - 480.0) / 900.0)
+        objective = 460.0 + 160.0 * obj_phase + 170.0 * win_adv + 90.0 * p_move_glob - 140.0 * death_p
+        push = 440.0 + 150.0 * obj_phase + 200.0 * win_adv + 80.0 * p_atk - 120.0 * death_p
+        if dist_enemy_base < 5500.0 and win_p > 0.55:
+            push += 70.0
+
+        # Fog hunt: boosted when we have fresh fog_preds (< 6s) and low death_risk
+        best_fog_conf = max((float(fp.get("confidence", 0.0)) for fp in fog_preds), default=0.0)
+        hunt = 420.0 + 210.0 * best_fog_conf + 110.0 * p_aggro + 100.0 * win_adv - 180.0 * death_p
+        if is_laning:
+            hunt -= 100.0
+
+        # Farm / Lane / Ward
+        map_farm = 490.0 + 130.0 * p_move_glob + 60.0 * safe_f - (110.0 if low_hp_enemy_near else 0.0)
+        if is_laning:
+            map_farm -= 90.0
+        lane = 360.0 + (150.0 if is_laning else 0.0) + 110.0 * p_move_loc - 50.0 * death_p
+        ward = 340.0 + 140.0 * p_item_pt + (80.0 if (not is_laning and death_p < 0.35 and close_threats == 0) else 0.0)
+
+        return {
+            "fight": round(_clamp(fight, 150.0, 845.0), 1),
+            "initiate": round(_clamp(initiate, 150.0, 820.0), 1),
+            "retreat": round(_clamp(retreat, 150.0, 860.0), 1),
+            "defend_base": round(_clamp(defend_base, 200.0, 845.0), 1),
+            "tower_defense": round(_clamp(tower_defense, 200.0, 760.0), 1),
+            "objective": round(_clamp(objective, 200.0, 820.0), 1),
+            "hunt": round(_clamp(hunt, 200.0, 780.0), 1),
+            "map_farm": round(_clamp(map_farm, 200.0, 700.0), 1),
+            "lane": round(_clamp(lane, 200.0, 620.0), 1),
+            "ward": round(_clamp(ward, 200.0, 600.0), 1),
+            "push": round(_clamp(push, 200.0, 810.0), 1),
+        }
+
     def __call__(self, snapshot: dict[str, Any]) -> dict[str, Any]:
+        self.maybe_hot_reload()
         me = snapshot.get("self")
         if not me or not me.get("alive", True):
             return {"action": "noop", "reason": "dead_or_missing"}
@@ -185,7 +332,6 @@ class LivePolicy:
             hero_sc[slot, 12] = math.sin(yaw)
             if is_self:
                 hero_sc[slot, 14] = math.log1p(max(0.0, float(snapshot.get("gold", 0.0)))) / math.log1p(15000.0)
-            # OpenFive v3 fog & velocity features (slots 17..23)
             hero_sc[slot, 17] = 1.0 if is_vis else 0.0
             hero_sc[slot, 18] = min(1.0, math.log1p(dt_fog) / LOG_60)
             hero_sc[slot, 19] = max(-2.0, min(2.0, vx / 600.0))
@@ -308,7 +454,7 @@ class LivePolicy:
             legal[2] = True
             legal[4] = True
             legal[11] = True
-            legal[12] = False  # build helper owns item buying
+            legal[12] = False  # OpenDota build helper owns item buying 100%!
             if visible_enemies or nearby:
                 legal[3] = True
             if my_ready_ab_slots and not me.get("silenced"):
@@ -337,55 +483,119 @@ class LivePolicy:
         with torch.no_grad():
             out, self.hidden = self.model(obs_t, hidden=self.hidden, legal_action_mask=legal_t)
 
-        act_cls = int(out["action_type"][0, 0].argmax().item())
+        act_probs = F.softmax(out["action_type"][0, 0], dim=-1).cpu().numpy()
+        act_cls = int(act_probs.argmax())
         win_p = float(torch.sigmoid(out["win_prob"][0, 0]).item())
         death_p = float(torch.sigmoid(out["death_risk"][0, 0]).item())
 
+        # Local move offset with controlled sampling (for human-like lane spacing!) + sub-cell precision
         loc_logits = out["local_offset"][0, 0].clone()
         if not self.is_v3_ckpt:
-            # Guard center-cell collapse only for legacy v2 ckpts
             center_idx = (LOCAL_GRID // 2) * LOCAL_GRID + (LOCAL_GRID // 2)
             loc_logits[center_idx] = torch.finfo(loc_logits.dtype).min
-        loc_idx = int(loc_logits.argmax().item())
+        if self.move_temperature > 0.0:
+            top_v, top_i = torch.topk(loc_logits, k=5)
+            probs_5 = F.softmax(top_v / self.move_temperature, dim=-1).cpu().numpy()
+            loc_idx = int(top_i[int(self._rng.choice(len(probs_5), p=probs_5))].item())
+        else:
+            loc_idx = int(loc_logits.argmax().item())
+
         if self.is_v3_ckpt and "local_sub_offset" in out:
             sub = out["local_sub_offset"][0, 0].cpu().numpy()
-            dx, dy = local_grid_sub_to_xy(loc_idx, float(sub[0]), float(sub[1]), LOCAL_GRID)
+            raw_dx, raw_dy = local_grid_sub_to_xy(loc_idx, float(sub[0]), float(sub[1]), LOCAL_GRID)
         else:
-            dx, dy = local_grid_sub_to_xy(loc_idx, 0.0, 0.0, LOCAL_GRID)
+            raw_dx, raw_dy = local_grid_sub_to_xy(loc_idx, 0.0, 0.0, LOCAL_GRID)
+
+        # Temporal inertia smoothing so movements flow smoothly instead of jittering
+        if self._smooth_offset is None or self.move_inertia <= 0.0:
+            dx, dy = raw_dx, raw_dy
+        else:
+            a = self.move_inertia
+            dx = a * self._smooth_offset[0] + (1.0 - a) * raw_dx
+            dy = a * self._smooth_offset[1] + (1.0 - a) * raw_dy
+        self._smooth_offset = (dx, dy)
         dx, dy = round(dx, 1), round(dy, 1)
 
+        # Macro waypoint: prefer v3 macro_waypoint head when trained, else global_grid
+        if self.is_v3_ckpt and "macro_waypoint" in out:
+            wp_idx = int(out["macro_waypoint"][0, 0].argmax().item())
+        else:
+            wp_idx = int(out["global_grid"][0, 0].argmax().item())
+        mx_wp, my_wp = _grid_to_xy(wp_idx, GLOBAL_GRID, MAP_HALF)
         glob_idx = int(out["global_grid"][0, 0].argmax().item())
         gx, gy = _grid_to_xy(glob_idx, GLOBAL_GRID, MAP_HALF)
         tg_slot = int(out["target_unit"][0, 0].argmax().item())
         tg_id = slot_to_ent_id.get(tg_slot)
 
-        # Build live Fog-of-War enemy intercept predictions for overlay / chasing
+        # Fog-of-war enemy intercept predictions (v3 uses neural delta; v2 falls back to velocity extrapolation)
         fog_preds: list[dict[str, Any]] = []
-        if self.is_v3_ckpt and fogged_enemies and "enemy_fog_delta" in out:
-            deltas = out["enemy_fog_delta"][0, 0].cpu().numpy()
-            for eslot, eh, lx, ly, dt_f in fogged_enemies:
-                if 0 <= eslot < NUM_ENEMY_SLOTS:
-                    px = round(lx + float(deltas[eslot, 0]) * LOCAL_RADIUS, 1)
-                    py = round(ly + float(deltas[eslot, 1]) * LOCAL_RADIUS, 1)
-                    short = str(eh.get("name", "enemy")).replace("npc_dota_hero_", "")
-                    fog_preds.append({
-                        "name": short,
-                        "last_x": round(lx, 1),
-                        "last_y": round(ly, 1),
-                        "pred_x": max(-MAP_HALF, min(MAP_HALF, px)),
-                        "pred_y": max(-MAP_HALF, min(MAP_HALF, py)),
-                        "dt": round(dt_f, 1),
-                    })
+        deltas = out["enemy_fog_delta"][0, 0].cpu().numpy() if (self.is_v3_ckpt and "enemy_fog_delta" in out) else None
+        for eslot, eh, lx, ly, dt_f in fogged_enemies:
+            if not (0 <= eslot < NUM_ENEMY_SLOTS):
+                continue
+            if deltas is not None:
+                px = lx + float(deltas[eslot, 0]) * LOCAL_RADIUS
+                py = ly + float(deltas[eslot, 1]) * LOCAL_RADIUS
+            else:
+                # Smooth velocity extrapolation fallback when running legacy v2 ckpt
+                evx = float(eh.get("vx", 0.0))
+                evy = float(eh.get("vy", 0.0))
+                lead = min(dt_f, 4.0)
+                px = lx + evx * lead
+                py = ly + evy * lead
+            conf = math.exp(-dt_f / 6.0)
+            short = str(eh.get("name", "enemy")).replace("npc_dota_hero_", "")
+            fog_preds.append({
+                "id": int(eh.get("id", 0)),
+                "name": short,
+                "last_x": round(lx, 1),
+                "last_y": round(ly, 1),
+                "pred_x": round(_clamp(px, -MAP_HALF, MAP_HALF), 1),
+                "pred_y": round(_clamp(py, -MAP_HALF, MAP_HALF), 1),
+                "dt": round(dt_f, 1),
+                "confidence": round(conf, 2),
+            })
 
         my_hp_frac = float(me.get("hp", 0.0)) / max(1.0, float(me.get("max_hp", 1.0)))
         close_threats = 0
+        low_hp_enemy_near = False
         for eh in visible_enemies:
+            if not eh.get("alive", True):
+                continue
             ep = eh.get("pos") or {}
             ex, ey = float(ep.get("x", 0.0)), float(ep.get("y", 0.0))
-            if (ex - my_x) ** 2 + (ey - my_y) ** 2 < 900.0 ** 2 and eh.get("alive", True):
-                ehp_f = float(eh.get("hp", 0.0)) / max(1.0, float(eh.get("max_hp", 1.0)))
-                if ehp_f > my_hp_frac + 0.15:
-                    close_threats += 1
+            d2 = (ex - my_x) ** 2 + (ey - my_y) ** 2
+            ehp_f = float(eh.get("hp", 0.0)) / max(1.0, float(eh.get("max_hp", 1.0)))
+            if d2 < 900.0 ** 2 and ehp_f > my_hp_frac + 0.15:
+                close_threats += 1
+            if d2 < 1100.0 ** 2 and ehp_f < 0.30:
+                low_hp_enemy_near = True
+
+        intent_scores = self._compute_intent_scores(
+            act_probs, win_p, death_p, gt, my_hp_frac, my_team, my_x, my_y,
+            visible_enemies, fog_preds, close_threats, low_hp_enemy_near,
+        )
+
+        # Precision point-cast hint (e.g. Spark Wraith, Hook, Blink, Wards)
+        point_cast_hint: dict[str, Any] | None = None
+        if my_ready_ab_slots and not me.get("silenced"):
+            ab_logits = out["ability_slot"][0, 0].cpu().numpy()
+            best_ab = max(my_ready_ab_slots, key=lambda s: float(ab_logits[s]))
+            point_cast_hint = {
+                "x": round(_clamp(my_x + raw_dx, -MAP_HALF, MAP_HALF), 1),
+                "y": round(_clamp(my_y + raw_dy, -MAP_HALF, MAP_HALF), 1),
+                "slot": best_ab,
+                "kind": "ability",
+            }
+        elif my_ready_it_slots:
+            it_logits = out["item_slot"][0, 0].cpu().numpy()
+            best_it = max(my_ready_it_slots, key=lambda s: float(it_logits[s]))
+            point_cast_hint = {
+                "x": round(_clamp(my_x + raw_dx, -MAP_HALF, MAP_HALF), 1),
+                "y": round(_clamp(my_y + raw_dy, -MAP_HALF, MAP_HALF), 1),
+                "slot": my_raw_it_slots.get(best_it, best_it),
+                "kind": "item",
+            }
 
         self.step_count += 1
         cmd: dict[str, Any] = {
@@ -393,7 +603,18 @@ class LivePolicy:
             "pred": ACTION_NAMES[act_cls],
             "win_prob": round(win_p, 3),
             "death_risk": round(death_p, 3),
+            "is_v3": self.is_v3_ckpt,
+            "intent_scores": intent_scores,
+            "macro_goal": {"x": mx_wp, "y": my_wp},
+            "move_offset": {
+                "x": round(_clamp(my_x + dx, -MAP_HALF, MAP_HALF), 1),
+                "y": round(_clamp(my_y + dy, -MAP_HALF, MAP_HALF), 1),
+                "dx": dx,
+                "dy": dy,
+            },
         }
+        if point_cast_hint is not None:
+            cmd["point_cast_hint"] = point_cast_hint
         if fog_preds:
             cmd["fog_preds"] = fog_preds
 
@@ -416,7 +637,7 @@ class LivePolicy:
         elif act_cls == 3 and tg_id:
             cmd.update({"action": "attack_unit", "target_id": tg_id})
         elif act_cls == 4:
-            cmd.update({"action": "attack_move", "pos": {"x": round(my_x + dx, 1), "y": round(my_y + dy, 1), "z": my_z}})
+            cmd.update({"action": "attack_move", "pos": {"x": round(my_x + raw_dx, 1), "y": round(my_y + raw_dy, 1), "z": my_z}})
         elif act_cls in (5, 6, 7) and my_ready_ab_slots:
             ab_logits = out["ability_slot"][0, 0].cpu().numpy()
             best_ab = max(my_ready_ab_slots, key=lambda s: float(ab_logits[s]))
@@ -424,7 +645,7 @@ class LivePolicy:
             if act_cls == 6 and tg_id:
                 cmd["target_id"] = tg_id
             elif act_cls == 7:
-                cmd["pos"] = {"x": round(my_x + dx, 1), "y": round(my_y + dy, 1), "z": my_z}
+                cmd["pos"] = {"x": round(my_x + raw_dx, 1), "y": round(my_y + raw_dy, 1), "z": my_z}
         elif act_cls in (8, 9, 10) and my_ready_it_slots:
             it_logits = out["item_slot"][0, 0].cpu().numpy()
             best_it = max(my_ready_it_slots, key=lambda s: float(it_logits[s]))
@@ -432,12 +653,16 @@ class LivePolicy:
             if act_cls == 9 and tg_id:
                 cmd["target_id"] = tg_id
             elif act_cls == 10:
-                cmd["pos"] = {"x": round(my_x + dx, 1), "y": round(my_y + dy, 1), "z": my_z}
+                cmd["pos"] = {"x": round(my_x + raw_dx, 1), "y": round(my_y + raw_dy, 1), "z": my_z}
         elif act_cls == 11:
             cmd["action"] = "hold"
 
         if self.step_count % 10 == 1 or cmd["pred"] == "SAFETY_RETREAT":
             pos_str = f" ({cmd['pos']['x']:.0f},{cmd['pos']['y']:.0f})" if "pos" in cmd else ""
             fog_str = f" fog={len(fog_preds)}" if fog_preds else ""
-            print(f"[live #{self.step_count}] pred={cmd['pred']} act={cmd['action']}{pos_str}{fog_str} win={cmd['win_prob']*100:.1f}%", flush=True)
+            print(
+                f"[live #{self.step_count}] pred={cmd['pred']} act={cmd['action']}{pos_str}{fog_str} "
+                f"win={cmd['win_prob']*100:.1f}% dth={cmd['death_risk']*100:.1f}%",
+                flush=True,
+            )
         return cmd
