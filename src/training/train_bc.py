@@ -253,7 +253,15 @@ def main() -> int:
             start_shard=0,
             seed=int(cfg["seed"]) + cursor.epoch + cursor.shard_idx,
         )
-        loader = DataLoader(ds, batch_size=micro_bs, num_workers=0, pin_memory=(device.type == "cuda"))
+        num_workers = int(cfg["runtime"].get("num_workers", 0)) if len(active_shards) >= 2 else 0
+        dl_kwargs = {
+            "batch_size": micro_bs,
+            "num_workers": num_workers,
+            "pin_memory": (device.type == "cuda"),
+        }
+        if num_workers > 0:
+            dl_kwargs["prefetch_factor"] = 2
+        loader = DataLoader(ds, **dl_kwargs)
         for batch in loader:
             obs = move_obs(batch["obs"], device)
             b_t = {k: v.to(device, non_blocking=True) for k, v in batch.items() if k != "obs"}

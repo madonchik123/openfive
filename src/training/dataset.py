@@ -424,8 +424,13 @@ class ReplaySequenceDataset(IterableDataset):
         self.seed = seed
 
     def __iter__(self) -> Iterator[dict[str, object]]:
-        rng = random.Random(self.seed)
+        worker_info = torch.utils.data.get_worker_info()
         paths = self.shard_paths[self.start_shard:]
+        if worker_info is not None:
+            paths = paths[worker_info.id :: worker_info.num_workers]
+            rng = random.Random(self.seed + worker_info.id * 9973)
+        else:
+            rng = random.Random(self.seed)
         if self.shuffle:
             paths = list(paths)
             rng.shuffle(paths)
