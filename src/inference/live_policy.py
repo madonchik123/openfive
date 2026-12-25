@@ -332,7 +332,12 @@ class LivePolicy:
                 self.last_move_pos = (tx, ty)
                 cmd.update({"action": "move_pos", "pos": {"x": tx, "y": ty, "z": my_z}})
         elif act_cls == 2:  # MOVE_GLOBAL
-            if self.last_move_pos is None or (gx - self.last_move_pos[0]) ** 2 + (gy - self.last_move_pos[1]) ** 2 > 180.0 ** 2:
+            fx, fy = (-6900.0, -6400.0) if my_team == 2 else (6900.0, 6400.0)
+            in_own_fountain = (gx - fx) ** 2 + (gy - fy) ** 2 < 1600.0 ** 2
+            if my_hp_frac > 0.80 and in_own_fountain:
+                # Don't yo-yo back into fountain at full HP on early checkpoints
+                pass
+            elif self.last_move_pos is None or (gx - self.last_move_pos[0]) ** 2 + (gy - self.last_move_pos[1]) ** 2 > 180.0 ** 2:
                 self.last_move_pos = (gx, gy)
                 cmd.update({"action": "move_pos", "pos": {"x": gx, "y": gy, "z": my_z}})
         elif act_cls == 3 and tg_id:  # ATTACK_UNIT
@@ -359,5 +364,6 @@ class LivePolicy:
             cmd["action"] = "hold"
 
         if self.step_count % 10 == 1 or cmd["pred"] == "SAFETY_RETREAT":
-            print(f"[live #{self.step_count}] pred={cmd['pred']} act={cmd['action']} win={cmd['win_prob']*100:.1f}%", flush=True)
+            pos_str = f" ({cmd['pos']['x']:.0f},{cmd['pos']['y']:.0f})" if "pos" in cmd else ""
+            print(f"[live #{self.step_count}] pred={cmd['pred']} act={cmd['action']}{pos_str} win={cmd['win_prob']*100:.1f}%", flush=True)
         return cmd
