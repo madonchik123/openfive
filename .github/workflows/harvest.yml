@@ -220,7 +220,7 @@ jobs:
                   with urllib.request.urlopen(req, timeout=60) as resp, dem.open('wb') as fh:
                       while chunk := resp.read(1 << 20):
                           fh.write(chunk)
-                  res = subprocess.run(['parser/target/release/openfive_replay', 'extract', str(dem), mid, str(raw)], check=True, capture_output=True)
+                  res = subprocess.run(['parser/target/release/openfive_replay', 'extract-v2', str(dem), mid, str(raw)], check=True, capture_output=True)
                   out.write_bytes(comp.compress(raw.read_bytes()))
                   ok += 1
               except Exception as e:

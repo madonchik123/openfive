@@ -75,13 +75,31 @@ def compute_loss(out: dict[str, torch.Tensor], batch: dict[str, torch.Tensor], l
 
     loss = loss_act + 0.5 * loss_loc + 0.25 * loss_glob + 0.2 * loss_win
 
+    y_ab = batch.get("y_ab_slot")
+    if y_ab is not None and (y_ab >= 0).any():
+        loss_ab = F.cross_entropy(
+            out["ability_slot"].reshape(-1, out["ability_slot"].shape[-1]),
+            y_ab.reshape(-1),
+            ignore_index=-100,
+        )
+        loss = loss + 0.8 * loss_ab
+
+    y_it = batch.get("y_item_slot")
+    if y_it is not None and (y_it >= 0).any():
+        loss_it = F.cross_entropy(
+            out["item_slot"].reshape(-1, out["item_slot"].shape[-1]),
+            y_it.reshape(-1),
+            ignore_index=-100,
+        )
+        loss = loss + 0.8 * loss_it
+
     if (y_tg >= 0).any():
         loss_tg = F.cross_entropy(
             out["target_unit"].reshape(-1, out["target_unit"].shape[-1]),
             y_tg.reshape(-1),
             ignore_index=-100,
         )
-        loss = loss + 0.5 * loss_tg
+        loss = loss + 0.6 * loss_tg
 
     if (y_buy >= 0).any():
         loss_buy = F.cross_entropy(
@@ -89,7 +107,7 @@ def compute_loss(out: dict[str, torch.Tensor], batch: dict[str, torch.Tensor], l
             y_buy.reshape(-1),
             ignore_index=-100,
         )
-        loss = loss + 0.5 * loss_buy
+        loss = loss + 0.6 * loss_buy
 
     return loss, {
         "loss": float(loss.detach().item()),

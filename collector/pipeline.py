@@ -64,7 +64,7 @@ def process_one(row: dict, src_tag: str, level: int = 6) -> tuple[bool, str]:
         os.replace(dem_part, dem_path)
 
         res = subprocess.run(
-            [str(PARSER_BIN), "extract", str(dem_path), mid, str(raw_jsonl)],
+            [str(PARSER_BIN), "extract-v2", str(dem_path), mid, str(raw_jsonl)],
             capture_output=True,
             text=True,
             timeout=180,

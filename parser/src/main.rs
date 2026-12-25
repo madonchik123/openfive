@@ -5,6 +5,7 @@
 //   - Hero entities & sample dynamic fields (position, HP, mana, abilities, items, attack target)
 //   - Total ticks and elapsed match duration
 mod extract;
+mod extract_v2;
 
 use prost::Message as _;
 use serde_json::json;
@@ -226,6 +227,46 @@ fn extract_cmd(path: &str, match_id: &str, out_path: &str) -> anyhow::Result<()>
     Ok(())
 }
 
+fn extract_v2_cmd(path: &str, match_id: &str, out_path: &str) -> anyhow::Result<()> {
+    let t0 = std::time::Instant::now();
+    let bytes = read_replay(path)?;
+    let mut parser = Parser::new(&bytes)?;
+    let obs = parser.register_observer::<extract_v2::ExtractorV2>();
+    parser.run_to_end()?;
+    let st = obs.borrow();
+
+    let file = std::fs::File::create(out_path)?;
+    let mut w = BufWriter::new(file);
+    let header = json!({
+        "type": "meta",
+        "schema_version": "v2",
+        "match_id": match_id,
+        "winner": st.game_winner,
+        "duration_s": (st.game_time * 10.0).round() / 10.0,
+        "sample_ticks": extract_v2::SAMPLE_TICKS,
+        "frames": st.frames.len(),
+        "orders": st.order_count,
+        "heroes": st.heroes_seen,
+        "player_to_hero": st.player_to_hero_eid,
+    });
+    writeln!(w, "{}", serde_json::to_string(&header)?)?;
+    for line in &st.frames {
+        writeln!(w, "{}", line)?;
+    }
+    w.flush()?;
+    eprintln!(
+        "extracted_v2 match={} frames={} orders={} heroes={} winner={} in {:.2}s -> {}",
+        match_id,
+        st.frames.len(),
+        st.order_count,
+        st.heroes_seen.len(),
+        st.game_winner,
+        t0.elapsed().as_secs_f64(),
+        out_path
+    );
+    Ok(())
+}
+
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     match (args.get(1).map(String::as_str), args.get(2)) {
@@ -235,6 +276,11 @@ fn main() -> anyhow::Result<()> {
             let out_path = args.get(4).map(String::as_str).unwrap_or("out.jsonl");
             extract_cmd(path, match_id, out_path)
         }
-        _ => anyhow::bail!("usage: openfive_replay inspect <replay> | extract <replay> <match_id> <out.jsonl>"),
+        (Some("extract-v2"), Some(path)) => {
+            let match_id = args.get(3).map(String::as_str).unwrap_or("0");
+            let out_path = args.get(4).map(String::as_str).unwrap_or("out_v2.jsonl");
+            extract_v2_cmd(path, match_id, out_path)
+        }
+        _ => anyhow::bail!("usage: openfive_replay inspect <replay> | extract <replay> <match_id> <out.jsonl> | extract-v2 <replay> <match_id> <out.jsonl>"),
     }
 }

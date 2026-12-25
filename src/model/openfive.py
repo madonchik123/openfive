@@ -37,18 +37,18 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-NUM_ACTION_TYPES = 11
+NUM_ACTION_TYPES = 14
 NUM_ABILITY_SLOTS = 8
-NUM_ITEM_SLOTS = 11       # 6 main + 3 backpack + 1 neutral + 1 TP
+NUM_ITEM_SLOTS = 11       # 6 main + 3 backpack + 1 TP + 1 neutral
 LOCAL_GRID = 17           # 17x17 = 289
 GLOBAL_GRID = 32          # 32x32 = 1024
 MAP_CHANNELS = 10
 GLOBAL_SCALAR_DIM = 24
-UNIT_SCALAR_DIM = 28
+UNIT_SCALAR_DIM = 40      # hp/mp/pos/rel/lvl/atk_r/yaw/nw/gold/bb/respawn + 16 unit_state bits
 ABILITY_DYNAMIC_DIM = 8
 ITEM_DYNAMIC_DIM = 8
 NUM_HERO_SLOTS = 10       # index 0 = self, 1..4 = allies, 5..9 = enemies
-NUM_OTHER_UNITS = 48      # creeps, neutrals, towers, barracks, projectiles, runes
+NUM_OTHER_UNITS = 64      # lane creeps, neutral camps, towers, barracks, fort, wards, runes, roshan
 TOTAL_ENTITIES = NUM_HERO_SLOTS + NUM_OTHER_UNITS + 1  # +1 global summary token
 
 
@@ -218,8 +218,10 @@ class OpenFiveNet(nn.Module):
         else:
             self.core = nn.LSTM(d_core, d_core, num_layers=cfg.core_layers, batch_first=True)
 
-        # Factorized OpenAI-Five Action Heads
+        # Factorized OpenAI-Five Action Heads (full abilities, items, neutrals, targets, macro!)
         self.action_type_head = nn.Linear(d_core, cfg.num_action_types)
+        self.ability_slot_head = nn.Linear(d_core, NUM_ABILITY_SLOTS)
+        self.item_slot_head = nn.Linear(d_core, NUM_ITEM_SLOTS)
         self.target_query = nn.Linear(d_core, d_set)
         self.target_key = nn.Linear(d_set, d_set)
         self.local_offset_head = nn.Linear(d_core, cfg.local_grid * cfg.local_grid)
@@ -340,6 +342,8 @@ class OpenFiveNet(nn.Module):
 
         out = {
             "action_type": action_logits.reshape(B, T, -1),
+            "ability_slot": self.ability_slot_head(z).reshape(B, T, -1),
+            "item_slot": self.item_slot_head(z).reshape(B, T, -1),
             "target_unit": target_logits.reshape(B, T, -1),
             "local_offset": self.local_offset_head(z).reshape(B, T, -1),
             "global_grid": self.global_grid_head(z).reshape(B, T, -1),

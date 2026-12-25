@@ -1,17 +1,17 @@
-"""Streaming Behavioral Cloning Dataset for OpenFive `.jsonl.zst` replay shards.
+"""Streaming Behavioral Cloning Dataset for OpenFive (supports BOTH schema v1 and v2).
 
-Reads the compact shards produced by `parser/target/release/openfive_replay extract`:
-  - Pairs every hero's live state with the EXACT ground-truth player unit order
-    issued for that hero (CDotaUserMsgSpectatorPlayerUnitOrders)!
-  - Encodes heroes, items, towers, positions (normalized to [-1, 1] over Dota's map
-    bounds ~[-8200, 8200]), and 16x16 minimap density channels.
-  - Maps Dota 2 UnitOrder integers into OpenFive's factorized action heads:
-      * action_type (11 classes)
-      * local_offset (17x17 relative grid around hero)
-      * global_grid (32x32 map grid)
-      * target_unit (matched entity slot index when target_index is a hero/tower)
-      * buy_item (item vocab index for PURCHASE_ITEM orders)
-      * win_target (1.0 if hero's team won, 0.0 if lost — used for win-prob & AWR!)
+For v2 shards (`extract-v2`), gives the model FULL OpenAI Five-grade context & exact labels:
+  - 10 real heroes (pos, facing cos/sin, HP/MP, lvl, networth, gold, buyback CD, respawn,
+    16 key unit_state64 flags: stun/silence/hex/root/disarm/muted/BKB/invis/invuln/smoke/...)
+  - Full ability sets (slots 0..7: ID, level, cooldown_rem, mana_cost, charges, ready)
+  - Full item sets (slots 0..10 incl. backpack, TP, neutral item: ID, cooldown_rem, charges)
+  - Map entities: lane creeps, neutral jungle camps, towers/barracks/fort, wards, runes, roshan
+  - Global context: game time, side, roshan alive, glyph CDs, team networth delta
+  - EXACT 14-class factorized action labels resolved from CDotaUserMsgSpectatorPlayerUnitOrders:
+      0=NOOP, 1=MOVE_OFFSET, 2=MOVE_GLOBAL, 3=ATTACK_UNIT, 4=ATTACK_MOVE,
+      5=CAST_AB_NO_TARGET, 6=CAST_AB_TARGET, 7=CAST_AB_POINT,
+      8=USE_ITEM_NO_TARGET, 9=USE_ITEM_TARGET, 10=USE_ITEM_POINT,
+      11=STOP_HOLD, 12=PURCHASE_ITEM, 13=TRAIN_ABILITY
 """
 from __future__ import annotations
 
@@ -44,24 +44,8 @@ from src.model.openfive import (
 MAP_HALF = 8200.0
 LOCAL_RADIUS = 1600.0
 
-# Dota 2 Enum.UnitOrder -> OpenFive action_type index
-ORDER_TO_ACTION = {
-    0: 0,   # NONE -> noop
-    1: 1,   # MOVE_TO_POSITION -> move_offset
-    2: 2,   # MOVE_TO_TARGET -> attack_unit / follow
-    3: 3,   # ATTACK_MOVE -> attack_move
-    4: 2,   # ATTACK_TARGET -> attack_unit
-    5: 4,   # CAST_POSITION -> cast_ability
-    6: 4,   # CAST_TARGET -> cast_ability
-    7: 4,   # CAST_TARGET_TREE -> cast_ability
-    8: 4,   # CAST_NO_TARGET -> cast_ability
-    9: 4,   # CAST_TOGGLE -> cast_ability
-    10: 7,  # HOLD_POSITION -> stop_hold
-    11: 9,  # TRAIN_ABILITY -> level_ability
-    15: 10, # PICKUP_RUNE -> pickup_rune
-    16: 8,  # PURCHASE_ITEM -> buy_item
-    21: 7,  # STOP -> stop_hold
-}
+# Key DOTA_UNIT_STATE_* bits extracted into hero_scalars[24..40]
+STATE_BITS = (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 13, 14, 15, 22, 24, 30)
 
 
 def _xy_to_grid(x: float, y: float, size: int, half: float = MAP_HALF) -> int:
@@ -76,28 +60,100 @@ def _local_xy_to_grid(dx: float, dy: float, size: int = LOCAL_GRID, radius: floa
     return gy * size + gx
 
 
-def _parse_item_slot(token: str) -> tuple[int, str]:
+def _item_slot_idx(raw_slot: int) -> int:
+    if 0 <= raw_slot <= 8:
+        return raw_slot
+    if raw_slot == 15:
+        return 9   # TP slot
+    if raw_slot == 16:
+        return 10  # neutral item slot
+    return -1
+
+
+def _parse_v1_item_slot(token: str) -> tuple[int, str]:
     slot_str, _, name = token.partition(":")
     try:
-        slot = int(slot_str)
+        return _item_slot_idx(int(slot_str)), name
     except ValueError:
-        slot = -1
-    if 0 <= slot <= 8:
-        return slot, name
-    if slot == 15:
-        return 9, name   # TP slot
-    if slot == 16:
-        return 10, name  # neutral slot
-    return -1, name
+        return -1, name
+
+
+def _resolve_order_v2(
+    o_type: int,
+    ord_row: dict,
+    my_x: float,
+    my_y: float,
+    ab_eid_to_slot: dict[int, int],
+    it_eid_to_slot: dict[int, int],
+) -> tuple[int, int, int]:
+    """Returns (action_type_14, ability_slot_or_-100, item_slot_or_-100)."""
+    ab_eid = int(ord_row.get("a", -1))
+    xy = ord_row.get("xy")
+    far = False
+    if xy and len(xy) >= 2:
+        dx, dy = float(xy[0]) - my_x, float(xy[1]) - my_y
+        far = (dx * dx + dy * dy) > (LOCAL_RADIUS * 0.9) ** 2
+
+    if o_type == 1:  # MOVE_TO_POSITION
+        return (2 if far else 1), -100, -100
+    if o_type in (2, 4):  # MOVE_TO_TARGET / ATTACK_TARGET
+        return 3, -100, -100
+    if o_type == 3:  # ATTACK_MOVE
+        return 4, -100, -100
+    if o_type in (10, 21):  # HOLD / STOP
+        return 11, -100, -100
+    if o_type == 16:  # PURCHASE_ITEM
+        return 12, -100, -100
+    if o_type == 11:  # TRAIN_ABILITY
+        return 13, ab_eid_to_slot.get(ab_eid, -100), -100
+    if o_type in (5, 6, 7, 8, 9):  # CAST_*
+        if ab_eid in it_eid_to_slot:
+            islot = it_eid_to_slot[ab_eid]
+            if o_type in (8, 9):
+                return 8, -100, islot
+            if o_type in (6, 7):
+                return 9, -100, islot
+            return 10, -100, islot
+        aslot = ab_eid_to_slot.get(ab_eid, -100)
+        if o_type in (8, 9):
+            return 5, aslot, -100
+        if o_type in (6, 7):
+            return 6, aslot, -100
+        return 7, aslot, -100
+    return -1, -100, -100
+
+
+def _map_order_v1(o_type: int, ord_row: dict, my_x: float, my_y: float) -> int:
+    xy = ord_row.get("xy")
+    far = False
+    if xy and len(xy) >= 2:
+        dx, dy = float(xy[0]) - my_x, float(xy[1]) - my_y
+        far = (dx * dx + dy * dy) > (LOCAL_RADIUS * 0.9) ** 2
+    return {
+        0: 0,
+        1: 2 if far else 1,
+        2: 3,
+        3: 4,
+        4: 3,
+        5: 7,
+        6: 6,
+        7: 6,
+        8: 5,
+        9: 5,
+        10: 11,
+        11: 13,
+        16: 12,
+        21: 11,
+    }.get(o_type, -1)
 
 
 def load_shard_records(path: Path, vocab: GameVocab, winning_only: bool = False) -> list[dict]:
-    """Converts one .jsonl.zst replay shard into hero-centric (obs, label) step dicts."""
     raw = zstd.ZstdDecompressor().decompress(path.read_bytes())
     lines = raw.decode("utf-8", errors="ignore").splitlines()
     if not lines:
         return []
     header = json.loads(lines[0])
+    is_v2 = header.get("schema_version") == "v2"
     winner = int(header.get("winner", 0))
     hero_names_by_eid = {int(k): str(v) for k, v in (header.get("heroes") or {}).items()}
 
@@ -107,16 +163,15 @@ def load_shard_records(path: Path, vocab: GameVocab, winning_only: bool = False)
             continue
         frame = json.loads(line)
         orders = frame.get("ord") or []
-        if not orders:
-            continue
         heroes = frame.get("h") or []
-        if not heroes:
+        if not orders or not heroes:
             continue
-        towers = frame.get("tw") or []
         gt = float(frame.get("gt", 0.0))
-
-        # Index heroes by entity id: [eid, team, hp, max_hp, mana, max_mana, lvl, ab_pts, atk_r, x, y, items]
+        g_info = frame.get("g") or [0, 0.0, 0.0]
+        raw_units = frame.get("u") if is_v2 else frame.get("tw")
+        raw_units = raw_units or []
         hero_by_eid = {int(h[0]): h for h in heroes}
+
         for ord_row in orders:
             units = ord_row.get("u") or []
             if not units:
@@ -125,13 +180,31 @@ def load_shard_records(path: Path, vocab: GameVocab, winning_only: bool = False)
             me = hero_by_eid.get(eid)
             if me is None:
                 continue
-            my_team = int(me[1])
+            my_team = int(me[2] if is_v2 else me[1])
             if winning_only and winner in (2, 3) and my_team != winner:
                 continue
-            o_type = int(ord_row.get("o", 0))
-            if o_type not in ORDER_TO_ACTION:
+            o_type = int(ord_row.get("o", -1))
+            my_x = float(me[10] if is_v2 else me[9])
+            my_y = float(me[11] if is_v2 else me[10])
+
+            ab_eid_to_slot: dict[int, int] = {}
+            it_eid_to_slot: dict[int, int] = {}
+            if is_v2:
+                for ab in me[18] or []:
+                    ab_eid_to_slot[int(ab[1])] = int(ab[0])
+                for it in me[19] or []:
+                    isl = _item_slot_idx(int(it[0]))
+                    if isl >= 0:
+                        it_eid_to_slot[int(it[1])] = isl
+                act_cls, y_ab_slot, y_it_slot = _resolve_order_v2(
+                    o_type, ord_row, my_x, my_y, ab_eid_to_slot, it_eid_to_slot
+                )
+            else:
+                act_cls = _map_order_v1(o_type, ord_row, my_x, my_y)
+                y_ab_slot, y_it_slot = -100, -100
+
+            if act_cls < 0:
                 continue
-            act_cls = ORDER_TO_ACTION[o_type]
 
             hero_ids = np.zeros((NUM_HERO_SLOTS,), dtype=np.int64)
             hero_sc = np.zeros((NUM_HERO_SLOTS, UNIT_SCALAR_DIM), dtype=np.float32)
@@ -144,42 +217,82 @@ def load_shard_records(path: Path, vocab: GameVocab, winning_only: bool = False)
             it_mask = np.zeros((NUM_HERO_SLOTS, NUM_ITEM_SLOTS), dtype=bool)
             minimap = np.zeros((MAP_CHANNELS, 16, 16), dtype=np.float32)
 
-            allies = [h for h in heroes if int(h[1]) == my_team and int(h[0]) != eid][:4]
-            enemies = [h for h in heroes if int(h[1]) != my_team][:5]
-            my_x, my_y = float(me[9]), float(me[10])
+            team_pos = 2 if is_v2 else 1
+            allies = [h for h in heroes if int(h[team_pos]) == my_team and int(h[0]) != eid][:4]
+            enemies = [h for h in heroes if int(h[team_pos]) != my_team][:5]
             slot_eids: dict[int, int] = {}
 
             def fill_hero(slot: int, h: list, ch_map: int) -> None:
                 h_eid = int(h[0])
                 slot_eids[h_eid] = slot
                 short = hero_names_by_eid.get(h_eid, "")
-                full_name = f"npc_dota_hero_{short.lower()}"
-                hero_ids[slot] = vocab.hero_to_idx.get(full_name, 0)
+                hero_ids[slot] = vocab.hero_to_idx.get(f"npc_dota_hero_{short.lower()}", 0)
                 hero_mask[slot] = True
-                hp, max_hp = float(h[2]), max(1.0, float(h[3]))
-                mp, max_mp = float(h[4]), max(1.0, float(h[5]))
-                hx, hy = float(h[9]), float(h[10])
+                if is_v2:
+                    t_num = int(h[2])
+                    hp, max_hp = float(h[3]), max(1.0, float(h[4]))
+                    mp, max_mp = float(h[5]), max(1.0, float(h[6]))
+                    lvl, ab_pts, atk_r = float(h[7]), float(h[8]), float(h[9])
+                    hx, hy, yaw = float(h[10]), float(h[11]), math.radians(float(h[12]))
+                    ustate = int(h[13])
+                    nw, gold, respawn, bb_cd = float(h[14]), float(h[15]), float(h[16]), float(h[17])
+                    hero_sc[slot, 11] = math.cos(yaw)
+                    hero_sc[slot, 12] = math.sin(yaw)
+                    hero_sc[slot, 13] = math.log1p(max(0.0, nw)) / math.log1p(50000.0)
+                    hero_sc[slot, 14] = math.log1p(max(0.0, gold)) / math.log1p(15000.0)
+                    hero_sc[slot, 15] = min(1.0, max(0.0, respawn) / 120.0)
+                    hero_sc[slot, 16] = min(1.0, max(0.0, bb_cd) / 480.0)
+                    for bi, bit in enumerate(STATE_BITS):
+                        hero_sc[slot, 24 + bi] = 1.0 if ((ustate >> bit) & 1) else 0.0
+                    for ab in h[18] or []:
+                        aslot, aname, alvl, cd_rem, mc, ch = int(ab[0]), str(ab[2]), float(ab[3]), float(ab[4]), float(ab[5]), float(ab[6])
+                        if 0 <= aslot < NUM_ABILITY_SLOTS:
+                            aid = vocab.ability_to_idx.get(aname, 0)
+                            ab_ids[slot, aslot] = aid
+                            ab_mask[slot, aslot] = aid > 0
+                            ab_dyn[slot, aslot, 0] = alvl / 4.0
+                            ab_dyn[slot, aslot, 1] = min(1.0, cd_rem / 120.0)
+                            ab_dyn[slot, aslot, 2] = 1.0 if (alvl > 0 and cd_rem <= 0.0 and mp >= mc) else 0.0
+                            ab_dyn[slot, aslot, 3] = min(1.0, mc / 500.0)
+                            ab_dyn[slot, aslot, 4] = min(1.0, ch / 10.0)
+                    for it in h[19] or []:
+                        isl, iname, cd_rem, ch = _item_slot_idx(int(it[0])), str(it[2]), float(it[3]), float(it[4])
+                        if 0 <= isl < NUM_ITEM_SLOTS:
+                            iid = vocab.item_to_idx.get(iname.replace("item_", ""), vocab.item_to_idx.get(iname, 0))
+                            it_ids[slot, isl] = iid
+                            it_mask[slot, isl] = iid > 0
+                            it_dyn[slot, isl, 0] = 1.0
+                            it_dyn[slot, isl, 1] = min(1.0, cd_rem / 120.0)
+                            it_dyn[slot, isl, 2] = 1.0 if cd_rem <= 0.0 else 0.0
+                            it_dyn[slot, isl, 3] = min(1.0, ch / 20.0)
+                else:
+                    t_num = int(h[1])
+                    hp, max_hp = float(h[2]), max(1.0, float(h[3]))
+                    mp, max_mp = float(h[4]), max(1.0, float(h[5]))
+                    lvl, ab_pts, atk_r = float(h[6]), float(h[7]), float(h[8])
+                    hx, hy = float(h[9]), float(h[10])
+                    for tok in h[11] or []:
+                        isl, iname = _parse_v1_item_slot(str(tok))
+                        if 0 <= isl < NUM_ITEM_SLOTS:
+                            iid = vocab.item_to_idx.get(iname.replace("item_", ""), vocab.item_to_idx.get(iname, 0))
+                            it_ids[slot, isl] = iid
+                            it_mask[slot, isl] = iid > 0
+                            it_dyn[slot, isl, 0] = 1.0
+
                 hero_sc[slot, 0] = hp / max_hp
                 hero_sc[slot, 1] = mp / max_mp
                 hero_sc[slot, 2] = hx / MAP_HALF
                 hero_sc[slot, 3] = hy / MAP_HALF
-                hero_sc[slot, 4] = (hx - my_x) / LOCAL_RADIUS
-                hero_sc[slot, 5] = (hy - my_y) / LOCAL_RADIUS
-                hero_sc[slot, 6] = float(h[6]) / 30.0
-                hero_sc[slot, 7] = float(h[7]) / 5.0
-                hero_sc[slot, 8] = float(h[8]) / 800.0
+                hero_sc[slot, 4] = np.clip((hx - my_x) / LOCAL_RADIUS, -4.0, 4.0)
+                hero_sc[slot, 5] = np.clip((hy - my_y) / LOCAL_RADIUS, -4.0, 4.0)
+                hero_sc[slot, 6] = lvl / 30.0
+                hero_sc[slot, 7] = ab_pts / 5.0
+                hero_sc[slot, 8] = atk_r / 800.0
                 hero_sc[slot, 9] = 1.0 if hp > 0 else 0.0
-                hero_sc[slot, 10] = 1.0 if int(h[1]) == my_team else -1.0
+                hero_sc[slot, 10] = 1.0 if t_num == my_team else -1.0
                 mx = int(np.clip((hx + MAP_HALF) / (2.0 * MAP_HALF) * 16, 0, 15))
                 my = int(np.clip((hy + MAP_HALF) / (2.0 * MAP_HALF) * 16, 0, 15))
                 minimap[ch_map, my, mx] += 1.0
-                for tok in h[11] or []:
-                    islot, iname = _parse_item_slot(str(tok))
-                    if 0 <= islot < NUM_ITEM_SLOTS:
-                        iid = vocab.item_to_idx.get(iname.replace("item_", ""), vocab.item_to_idx.get(iname, 0))
-                        it_ids[slot, islot] = iid
-                        it_mask[slot, islot] = iid > 0
-                        it_dyn[slot, islot, 0] = 1.0
 
             fill_hero(0, me, 0)
             for i, ah in enumerate(allies, start=1):
@@ -187,30 +300,53 @@ def load_shard_records(path: Path, vocab: GameVocab, winning_only: bool = False)
             for i, eh in enumerate(enemies, start=5):
                 fill_hero(i, eh, 2)
 
+            # Prioritize nearest non-hero entities (creeps, neutrals, towers, wards, runes, roshan)
+            scored_units = []
+            for u in raw_units:
+                ux = float(u[5] if is_v2 else u[4])
+                uy = float(u[6] if is_v2 else u[5])
+                d2 = (ux - my_x) ** 2 + (uy - my_y) ** 2
+                ukind = int(u[2])
+                # Always keep towers/forts/roshan high priority alongside nearby creeps/neutrals
+                pri = 0.0 if (is_v2 and ukind in (2, 3, 4, 8)) else d2
+                scored_units.append((pri, u))
+            scored_units.sort(key=lambda x: x[0])
+
             unit_kinds = np.zeros((NUM_OTHER_UNITS,), dtype=np.int64)
             unit_sc = np.zeros((NUM_OTHER_UNITS, UNIT_SCALAR_DIM), dtype=np.float32)
             unit_mask = np.zeros((NUM_OTHER_UNITS,), dtype=bool)
-            for ui, tw in enumerate(towers[:NUM_OTHER_UNITS]):
-                t_eid, t_team, t_kind, t_hp, tx, ty = int(tw[0]), int(tw[1]), int(tw[2]), float(tw[3]), float(tw[4]), float(tw[5])
-                slot_eids[t_eid] = NUM_HERO_SLOTS + ui
-                unit_kinds[ui] = 1 + t_kind
+            for ui, (_, u) in enumerate(scored_units[:NUM_OTHER_UNITS]):
+                u_eid, u_team, u_kind = int(u[0]), int(u[1]), int(u[2])
+                if is_v2:
+                    u_hp, u_max_hp, ux, uy = float(u[3]), max(1.0, float(u[4])), float(u[5]), float(u[6])
+                else:
+                    u_hp, u_max_hp, ux, uy = float(u[3]), 2500.0, float(u[4]), float(u[5])
+                slot_eids[u_eid] = NUM_HERO_SLOTS + ui
+                unit_kinds[ui] = 1 + min(14, max(0, u_kind))
                 unit_mask[ui] = True
-                unit_sc[ui, 0] = t_hp / 2500.0
-                unit_sc[ui, 2] = tx / MAP_HALF
-                unit_sc[ui, 3] = ty / MAP_HALF
-                unit_sc[ui, 4] = (tx - my_x) / LOCAL_RADIUS
-                unit_sc[ui, 5] = (ty - my_y) / LOCAL_RADIUS
+                unit_sc[ui, 0] = u_hp / u_max_hp
+                unit_sc[ui, 2] = ux / MAP_HALF
+                unit_sc[ui, 3] = uy / MAP_HALF
+                unit_sc[ui, 4] = np.clip((ux - my_x) / LOCAL_RADIUS, -4.0, 4.0)
+                unit_sc[ui, 5] = np.clip((uy - my_y) / LOCAL_RADIUS, -4.0, 4.0)
                 unit_sc[ui, 9] = 1.0
-                unit_sc[ui, 10] = 1.0 if t_team == my_team else -1.0
-                mx = int(np.clip((tx + MAP_HALF) / (2.0 * MAP_HALF) * 16, 0, 15))
-                my = int(np.clip((ty + MAP_HALF) / (2.0 * MAP_HALF) * 16, 0, 15))
-                minimap[3 if t_team == my_team else 4, my, mx] += 1.0
+                unit_sc[ui, 10] = 1.0 if u_team == my_team else (-1.0 if u_team in (2, 3) else 0.0)
+                mx = int(np.clip((ux + MAP_HALF) / (2.0 * MAP_HALF) * 16, 0, 15))
+                my = int(np.clip((uy + MAP_HALF) / (2.0 * MAP_HALF) * 16, 0, 15))
+                ch = 3 if u_team == my_team else (4 if u_team in (2, 3) else 5)
+                if is_v2 and u_kind in (0, 1):
+                    ch = 6 if u_kind == 0 else 7
+                minimap[ch, my, mx] += 1.0
 
             g_sc = np.zeros((GLOBAL_SCALAR_DIM,), dtype=np.float32)
             g_sc[0] = math.log1p(max(0.0, gt)) / math.log1p(3600.0)
             g_sc[1] = 1.0 if my_team == 2 else -1.0
             g_sc[2] = float(len(allies)) / 4.0
             g_sc[3] = float(len(enemies)) / 5.0
+            if is_v2:
+                g_sc[4] = float(g_info[0])
+                g_sc[5] = min(1.0, float(g_info[1]) / 300.0)
+                g_sc[6] = min(1.0, float(g_info[2]) / 300.0)
 
             xy = ord_row.get("xy")
             if xy and len(xy) >= 2:
@@ -223,9 +359,7 @@ def load_shard_records(path: Path, vocab: GameVocab, winning_only: bool = False)
 
             tg_eid = int(ord_row.get("tg", 0))
             target_lbl = slot_eids.get(tg_eid, -100)
-            buy_lbl = -100
-            if act_cls == 8:  # PURCHASE_ITEM
-                buy_lbl = vocab.item_id_to_idx.get(int(ord_row.get("a", 0)), -100)
+            buy_lbl = vocab.item_id_to_idx.get(int(ord_row.get("a", 0)), -100) if act_cls == 12 else -100
 
             samples.append({
                 "obs": {
@@ -245,6 +379,8 @@ def load_shard_records(path: Path, vocab: GameVocab, winning_only: bool = False)
                     "minimap": minimap,
                 },
                 "y_action": act_cls,
+                "y_ab_slot": y_ab_slot,
+                "y_item_slot": y_it_slot,
                 "y_target": target_lbl,
                 "y_local": local_lbl,
                 "y_global": global_lbl,
@@ -297,6 +433,8 @@ class ReplaySequenceDataset(IterableDataset):
                 yield {
                     "obs": obs,
                     "y_action": torch.tensor([c["y_action"] for c in chunk], dtype=torch.long),
+                    "y_ab_slot": torch.tensor([c["y_ab_slot"] for c in chunk], dtype=torch.long),
+                    "y_item_slot": torch.tensor([c["y_item_slot"] for c in chunk], dtype=torch.long),
                     "y_target": torch.tensor([c["y_target"] for c in chunk], dtype=torch.long),
                     "y_local": torch.tensor([c["y_local"] for c in chunk], dtype=torch.long),
                     "y_global": torch.tensor([c["y_global"] for c in chunk], dtype=torch.long),

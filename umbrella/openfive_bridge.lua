@@ -430,9 +430,46 @@ local function vec_to_table(v)
 	return { x = v.x, y = v.y, z = v.z }
 end
 
-local function encode_unit(unit, team)
+local function encode_abilities(hero)
+	local out = {}
+	for slot = 0, 7 do
+		local ab = NPC.GetAbilityByIndex(hero, slot)
+		if ab then
+			out[#out + 1] = {
+				slot = slot,
+				name = Ability.GetName(ab),
+				level = Ability.GetLevel(ab),
+				cd = Ability.GetCooldown(ab),
+				mc = Ability.GetManaCost(ab),
+				ready = Ability.IsReady(ab),
+			}
+		end
+	end
+	return out
+end
+
+local function encode_items(hero)
+	local out = {}
+	local slots = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 15, 16 }
+	for _, slot in ipairs(slots) do
+		local it = NPC.GetItemByIndex(hero, slot)
+		if it then
+			out[#out + 1] = {
+				slot = slot,
+				name = Ability.GetName(it),
+				cd = Ability.GetCooldown(it),
+				charges = Item.GetCurrentCharges(it),
+				ready = Ability.IsReady(it),
+			}
+		end
+	end
+	return out
+end
+
+local function encode_unit(unit, team, include_kit)
 	local pos = Entity.GetAbsOrigin(unit)
-	return {
+	local u = {
+		id = Entity.GetIndex(unit),
 		name = NPC.GetUnitName(unit),
 		team = Entity.GetTeamNum(unit),
 		is_ally = Entity.GetTeamNum(unit) == team,
@@ -442,7 +479,20 @@ local function encode_unit(unit, team)
 		max_mana = NPC.GetMaxMana(unit),
 		pos = vec_to_table(pos),
 		alive = Entity.IsAlive(unit),
+		stunned = NPC.IsStunned(unit),
+		silenced = NPC.IsSilenced(unit),
+		hexed = NPC.HasState(unit, Enum.ModifierState.MODIFIER_STATE_HEXED),
+		rooted = NPC.HasState(unit, Enum.ModifierState.MODIFIER_STATE_ROOTED),
+		disarmed = NPC.HasState(unit, Enum.ModifierState.MODIFIER_STATE_DISARMED),
+		debuff_immune = NPC.HasState(unit, Enum.ModifierState.MODIFIER_STATE_DEBUFF_IMMUNE),
+		invisible = NPC.HasState(unit, Enum.ModifierState.MODIFIER_STATE_INVISIBLE),
+		invulnerable = NPC.HasState(unit, Enum.ModifierState.MODIFIER_STATE_INVULNERABLE),
 	}
+	if include_kit then
+		u.abilities = encode_abilities(unit)
+		u.items = encode_items(unit)
+	end
+	return u
 end
 
 local function build_snapshot(local_hero)
@@ -451,44 +501,84 @@ local function build_snapshot(local_hero)
 	local heroes = {}
 	for _, h in ipairs(Heroes.GetAll()) do
 		if h and not Entity.IsDormant(h) then
-			heroes[#heroes + 1] = encode_unit(h, team)
+			heroes[#heroes + 1] = encode_unit(h, team, true)
 		end
 	end
 	local nearby = {}
 	for _, npc in ipairs(NPCs.InRadius(hero_pos, K.NEAR_RADIUS, team, Enum.TeamType.TEAM_BOTH, false, true)) do
 		if npc and not Entity.IsDormant(npc) and Entity.IsAlive(npc) then
-			nearby[#nearby + 1] = encode_unit(npc, team)
-			if #nearby >= 40 then break end
+			nearby[#nearby + 1] = encode_unit(npc, team, false)
+			if #nearby >= 48 then break end
 		end
 	end
 	local p = Players.GetLocal()
 	local gold = p and Player.GetTotalGold(p) or 0
 	return {
+		v = 2,
 		tick = state.seq,
 		game_time = GameRules.GetGameTime(),
 		team = team,
 		gold = gold,
-		self = encode_unit(local_hero, team),
+		self = encode_unit(local_hero, team, true),
 		heroes = heroes,
 		nearby = nearby,
 	}
+end
+
+local function find_entity_by_index(target_id)
+	if not target_id then return nil end
+	for _, h in ipairs(Heroes.GetAll()) do
+		if h and Entity.GetIndex(h) == target_id then return h end
+	end
+	for _, npc in ipairs(NPCs.GetAll()) do
+		if npc and Entity.GetIndex(npc) == target_id then return npc end
+	end
+	return nil
 end
 
 local function execute_action(local_hero, action_tbl)
 	local p = Players.GetLocal()
 	if not p or not action_tbl then return end
 	local kind = action_tbl.action
+	local issuer = Enum.PlayerOrderIssuer.DOTA_ORDER_ISSUER_PASSED_UNIT_ONLY
 	if kind == "move_pos" and action_tbl.pos then
 		local v = Vector(action_tbl.pos.x, action_tbl.pos.y, action_tbl.pos.z or 0)
-		Player.PrepareUnitOrders(
-			p,
-			Enum.UnitOrder.DOTA_UNIT_ORDER_MOVE_TO_POSITION,
-			nil,
-			v,
-			nil,
-			Enum.PlayerOrderIssuer.DOTA_ORDER_ISSUER_PASSED_UNIT_ONLY,
-			local_hero
-		)
+		Player.PrepareUnitOrders(p, Enum.UnitOrder.DOTA_UNIT_ORDER_MOVE_TO_POSITION, nil, v, nil, issuer, local_hero)
+	elseif kind == "attack_move" and action_tbl.pos then
+		local v = Vector(action_tbl.pos.x, action_tbl.pos.y, action_tbl.pos.z or 0)
+		Player.PrepareUnitOrders(p, Enum.UnitOrder.DOTA_UNIT_ORDER_ATTACK_MOVE, nil, v, nil, issuer, local_hero)
+	elseif kind == "attack_unit" and action_tbl.target_id then
+		local target = find_entity_by_index(action_tbl.target_id)
+		if target then Player.AttackTarget(p, local_hero, target) end
+	elseif kind == "cast_ability" and action_tbl.slot ~= nil then
+		local ab = NPC.GetAbilityByIndex(local_hero, action_tbl.slot)
+		if not ab or not Ability.IsReady(ab) then return end
+		if action_tbl.target_id then
+			local target = find_entity_by_index(action_tbl.target_id)
+			if target then Ability.CastTarget(ab, target) end
+		elseif action_tbl.pos then
+			Ability.CastPosition(ab, Vector(action_tbl.pos.x, action_tbl.pos.y, action_tbl.pos.z or 0))
+		else
+			Ability.CastNoTarget(ab)
+		end
+	elseif kind == "use_item" and action_tbl.slot ~= nil then
+		local it = NPC.GetItemByIndex(local_hero, action_tbl.slot)
+		if not it or not Ability.IsReady(it) then return end
+		if action_tbl.target_id then
+			local target = find_entity_by_index(action_tbl.target_id)
+			if target then Ability.CastTarget(it, target) end
+		elseif action_tbl.pos then
+			Ability.CastPosition(it, Vector(action_tbl.pos.x, action_tbl.pos.y, action_tbl.pos.z or 0))
+		else
+			Ability.CastNoTarget(it)
+		end
+	elseif kind == "buy_item" and action_tbl.item_id then
+		Player.PrepareUnitOrders(p, Enum.UnitOrder.DOTA_UNIT_ORDER_PURCHASE_ITEM, nil, Vector(0, 0, 0), nil, issuer, local_hero)
+	elseif kind == "level_ability" and action_tbl.slot ~= nil then
+		local ab = NPC.GetAbilityByIndex(local_hero, action_tbl.slot)
+		if ab then
+			Player.PrepareUnitOrders(p, Enum.UnitOrder.DOTA_UNIT_ORDER_TRAIN_ABILITY, nil, Vector(0, 0, 0), ab, issuer, local_hero)
+		end
 	elseif kind == "hold" then
 		Player.HoldPosition(p, local_hero)
 	end
