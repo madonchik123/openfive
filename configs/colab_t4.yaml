@@ -10,6 +10,7 @@ runtime:
 
 data:
   shards_dir: /content/drive/MyDrive/openfive/shards
+  hf_dataset_repo: "madonchik123/openfive-replays"
 
 training:
   micro_batch_size: 64

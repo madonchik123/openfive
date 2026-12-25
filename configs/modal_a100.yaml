@@ -17,7 +17,7 @@ model:
 
 data:
   shards_dir: /vol/openfive/shards
-  hf_dataset_repo: ""
+  hf_dataset_repo: "madonchik123/openfive-replays"
 
 training:
   micro_batch_size: 128

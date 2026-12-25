@@ -17,7 +17,7 @@ model:
 
 data:
   shards_dir: /kaggle/tmp/openfive_shards
-  hf_dataset_repo: ""       # set via --hf-repo or HF_DATASET_REPO secret
+  hf_dataset_repo: "madonchik123/openfive-replays"
 
 training:
   micro_batch_size: 64
