@@ -368,23 +368,25 @@ local UI = localization.WrapLibrary(Menu)
 local L = localization.Get
 
 local K = {
-	STEP_URL = "http://127.0.0.1:17555/step",
-	RECORD_URL = "http://127.0.0.1:17555/record",
+	STATE_FILE = "openfive_state.ipc",
+	ACTION_FILE = "openfive_action.ipc",
+	RECORD_FILE = "openfive_record.jsonl",
 	STEP_INTERVAL = 0.133,
-	REQUEST_TIMEOUT = 0.25,
 	NEAR_RADIUS = 1600,
 	MODE_SHADOW = 0,
 	MODE_RECORD = 1,
 	MODE_CONTROL = 2,
+	END_MARK = "|END\n",
 }
 
 local ui = {}
 local state = {
 	hero = nil,
 	next_step = 0,
-	in_flight = false,
 	seq = 0,
+	last_exec_seq = 0,
 	last_action = nil,
+	ipc_dir = nil,
 }
 
 do
@@ -421,9 +423,70 @@ end
 local function clear_match()
 	state.hero = nil
 	state.next_step = 0
-	state.in_flight = false
 	state.seq = 0
+	state.last_exec_seq = 0
 	state.last_action = nil
+end
+
+local function ipc_path(filename)
+	if not state.ipc_dir then
+		local base = Engine.GetCheatDirectory()
+		if not base or base == "" then return nil end
+		local tail = string.sub(base, -1)
+		if tail == "\\" or tail == "/" then
+			state.ipc_dir = base
+		else
+			state.ipc_dir = base .. "\\"
+		end
+	end
+	return state.ipc_dir .. filename
+end
+
+local function write_frame(filename, seq, payload_json)
+	local path = ipc_path(filename)
+	if not path then return false end
+	local f = io.open(path, "w")
+	if not f then
+		log("cannot open " .. filename)
+		return false
+	end
+	f:write(tostring(seq), "|", payload_json, K.END_MARK)
+	f:close()
+	return true
+end
+
+local function append_line(filename, payload_json)
+	local path = ipc_path(filename)
+	if not path then return false end
+	local f = io.open(path, "a")
+	if not f then
+		log("cannot append " .. filename)
+		return false
+	end
+	f:write(payload_json, "\n")
+	f:close()
+	return true
+end
+
+local function read_action_frame()
+	local path = ipc_path(K.ACTION_FILE)
+	if not path then return nil, nil end
+	local f = io.open(path, "r")
+	if not f then return nil, nil end
+	local raw = f:read("*a")
+	f:close()
+	if not raw or string.sub(raw, -4) ~= "|END" and string.sub(raw, -5) ~= "|END\n" then
+		return nil, nil
+	end
+	local sep = string.find(raw, "|", 1, true)
+	if not sep then return nil, nil end
+	local seq = tonumber(string.sub(raw, 1, sep - 1))
+	if not seq then return nil, nil end
+	local tail_len = string.sub(raw, -1) == "\n" and 5 or 4
+	local body = string.sub(raw, sep + 1, #raw - tail_len)
+	local decoded = JSON:decode(body)
+	if type(decoded) ~= "table" then return nil, nil end
+	return seq, decoded
 end
 
 local function vec_to_table(v)
@@ -584,21 +647,6 @@ local function execute_action(local_hero, action_tbl)
 	end
 end
 
-local function on_step_response(res)
-	state.in_flight = false
-	if tonumber(res.code) ~= 200 then
-		log("http " .. tostring(res.code))
-		return
-	end
-	local decoded = JSON:decode(res.response)
-	if type(decoded) ~= "table" then return end
-	if decoded.tick and decoded.tick < state.seq - 1 then return end
-	state.last_action = decoded
-	if ui.mode:Get() == K.MODE_CONTROL and state.hero then
-		execute_action(state.hero, decoded)
-	end
-end
-
 local script = {}
 
 function script.OnUpdate()
@@ -618,24 +666,21 @@ function script.OnUpdate()
 		state.hero = hero
 	end
 	if ui.mode:Get() == K.MODE_RECORD then return end
-	if state.in_flight then return end
+
+	local resp_seq, decoded = read_action_frame()
+	if resp_seq and decoded and resp_seq > state.last_exec_seq and resp_seq >= state.seq - 1 then
+		state.last_exec_seq = resp_seq
+		state.last_action = decoded
+		if ui.mode:Get() == K.MODE_CONTROL then
+			execute_action(hero, decoded)
+		end
+	end
 
 	local now = GameRules.GetGameTime()
 	if now < state.next_step then return end
 	state.next_step = now + K.STEP_INTERVAL
 	state.seq = state.seq + 1
-	state.in_flight = true
-
-	local payload = JSON:encode(build_snapshot(hero))
-	local sent = HTTP.Request("POST", K.STEP_URL, {
-		headers = { ["Content-Type"] = "application/json" },
-		data = payload,
-		timeout = K.REQUEST_TIMEOUT,
-	}, on_step_response)
-	if not sent then
-		state.in_flight = false
-		log("step request failed to queue")
-	end
+	write_frame(K.STATE_FILE, state.seq, JSON:encode(build_snapshot(hero)))
 end
 
 function script.OnPrepareUnitOrders(data)
@@ -653,11 +698,7 @@ function script.OnPrepareUnitOrders(data)
 		target = data.target and Entity.GetClassName(data.target) or nil,
 		snapshot = build_snapshot(hero),
 	}
-	HTTP.Request("POST", K.RECORD_URL, {
-		headers = { ["Content-Type"] = "application/json" },
-		data = JSON:encode(event),
-		timeout = K.REQUEST_TIMEOUT,
-	}, function() end)
+	append_line(K.RECORD_FILE, JSON:encode(event))
 	return true
 end
 
