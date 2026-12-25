@@ -1,17 +1,9 @@
-# OpenFive Cloud Replay Harvester (0 GB used on local PC)
+# OpenFive TURBO Cloud Replay Harvester (16 runners x 8 threads = 128-way concurrent!)
 #
-# Reuses the battle-tested dc-build-brain pattern:
-#   1. Auto-refreshes Webshare proxies from secrets.OPENFIVE_PROXY_URL
-#   2. Samples recent pro + Immortal match IDs from OpenDota
-#   3. Fetches replay salts via dc-build-brain's GC bot (secrets.STEAM_REFRESH_TOKENS_*)
-#   4. Streams .dem.bz2 -> Rust openfive_replay extract -> zstd (.jsonl.zst) -> deletes raw
-#   5. Uploads compact shards straight to Hugging Face Hub (secrets.HF_TOKEN + HF_DATASET_REPO)
-#
-# Required GitHub Secrets:
-#   OPENFIVE_PROXY_URL        (Webshare auto-updating download URL)
-#   STEAM_REFRESH_TOKENS_1..N (same packed secrets as dc-build-brain)
-#   HF_TOKEN                  (Hugging Face write token)
-#   HF_DATASET_REPO           (e.g. madonchik123/openfive-replays)
+# - Extracts FULL schema_v2 (10 real heroes, abilities+CDs, items+neutrals, unitState64,
+#   lane creeps, neutral jungle camps, towers, wards, runes, Roshan, glyph, pings, exact orders)
+# - Incremental Hugging Face Hub uploads every 30 matches (live streaming into HF dataset!)
+# - Optional `reuse_salts_run` skips salt fetching and reuses an existing run's openfive-salts artifact
 name: OpenFive Harvest
 
 on:
@@ -28,13 +20,13 @@ on:
       hours:
         description: "Lookback window in hours for public matches"
         default: "72"
-      private_repo:
-        description: "Keep Hugging Face dataset private (false = public)"
-        type: boolean
-        default: false
+      reuse_salts_run:
+        description: "Optional run ID to reuse its openfive-salts artifact (skip salts step)"
+        default: ""
 
 permissions:
   contents: write
+  actions: read
 
 concurrency:
   group: openfive-harvest
@@ -43,8 +35,9 @@ concurrency:
 jobs:
   salts:
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    timeout-minutes: 90
     env:
+      GH_TOKEN: ${{ github.token }}
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
       HF_DATASET_REPO: ${{ secrets.HF_DATASET_REPO }}
       OPENFIVE_PROXY_URL: ${{ secrets.OPENFIVE_PROXY_URL }}
@@ -56,24 +49,52 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Check out dc-build-brain salt bot (private/public token compatible)
+      - name: Reuse existing openfive-salts artifact
+        if: ${{ inputs.reuse_salts_run != '' }}
+        run: |
+          mkdir -p prev_salts shards_in
+          gh run download "${{ inputs.reuse_salts_run }}" -n openfive-salts -D prev_salts
+          python -c "
+          import json
+          from pathlib import Path
+          seen = set()
+          rows = []
+          for p in sorted(Path('prev_salts').rglob('*.jsonl')):
+              for l in p.read_text().splitlines():
+                  if not l.strip(): continue
+                  r = json.loads(l)
+                  mid = str(r.get('match_id', ''))
+                  if mid and mid not in seen and r.get('salt'):
+                      seen.add(mid)
+                      rows.append(json.dumps(r, separators=(',', ':')) + '\n')
+          for i in range(16):
+              Path(f'shards_in/salts-{i}.jsonl').write_text(''.join(rows[i::16]))
+          print(f're-sharded {len(rows)} cached salts across 16 runners!')
+          "
+
+      - name: Check out dc-build-brain salt bot
+        if: ${{ inputs.reuse_salts_run == '' }}
         uses: actions/checkout@v4
         with:
           repository: madonchik123/dc-build-brain
           path: dc_brain_bot
 
       - uses: actions/setup-python@v5
+        if: ${{ inputs.reuse_salts_run == '' }}
         with:
           python-version: "3.11"
 
       - uses: actions/setup-node@v4
+        if: ${{ inputs.reuse_salts_run == '' }}
         with:
           node-version: "22"
 
       - name: Install Python deps
+        if: ${{ inputs.reuse_salts_run == '' }}
         run: pip install -q huggingface_hub
 
       - name: Build skip list from existing HF shards
+        if: ${{ inputs.reuse_salts_run == '' }}
         run: |
           mkdir -p data/ids
           python -c "
@@ -95,12 +116,14 @@ jobs:
           "
 
       - name: Refresh Webshare proxies
+        if: ${{ inputs.reuse_salts_run == '' }}
         run: |
           mkdir -p data/secrets
           python collector/refresh_proxies.py --force
           cp data/secrets/proxies.txt dc_brain_bot/bot/.proxies
 
       - name: Collect pro & Immortal match IDs
+        if: ${{ inputs.reuse_salts_run == '' }}
         run: |
           python collector/collect_ids.py \
             --out data/ids/batch.txt \
@@ -109,18 +132,17 @@ jobs:
             --hours "${{ inputs.hours || '72' }}" \
             --skip data/ids/skip_hf.txt
 
-      - name: Fetch replay salts
+      - name: Fetch replay salts (OpenDota proxies first -> Steam GC fallback)
+        if: ${{ inputs.reuse_salts_run == '' }}
         working-directory: dc_brain_bot/bot
         run: |
           mkdir -p "$GITHUB_WORKSPACE/data/salts"
           npm ci --omit=dev
-          # 1) Try OpenDota API across our 10 rotating proxies first (0 Steam account risk, ~20k/day polite pool)
           python "$GITHUB_WORKSPACE/collector/fetch_salts_opendota.py" \
             --ids "$GITHUB_WORKSPACE/data/ids/batch.txt" \
             --out "$GITHUB_WORKSPACE/data/salts/batch.jsonl" \
             --deferred-out "$GITHUB_WORKSPACE/data/salts/deferred_od.txt" \
             --per-ip-daily 2000 --rpm 45 --workers 10 --no-refresh || true
-          # 2) For any matches OpenDota didn't have salts for yet, fall back to Steam GC accounts
           if [ -s "$GITHUB_WORKSPACE/data/salts/deferred_od.txt" ]; then
             echo "Filling remaining salts via Steam GC accounts..."
             node salts.js "$GITHUB_WORKSPACE/data/salts/deferred_od.txt" "$GITHUB_WORKSPACE/data/salts/batch.jsonl" \
@@ -130,7 +152,8 @@ jobs:
               --deferred-out "$GITHUB_WORKSPACE/data/salts/deferred_gc.txt" || true
           fi
 
-      - name: Split salts into 8 shards
+      - name: Split salts into 16 shards
+        if: ${{ inputs.reuse_salts_run == '' }}
         run: |
           mkdir -p shards_in
           python -c "
@@ -146,9 +169,9 @@ jobs:
                   seen.add(mid)
                   r['source'] = meta.get(mid, 'pub')
                   rows.append(json.dumps(r, separators=(',', ':')) + '\n')
-          for i in range(8):
-              open(f'shards_in/salts-{i}.jsonl', 'w').writelines(rows[i::8])
-          print(f'prepared {len(rows)} unique replay jobs across 8 runners')
+          for i in range(16):
+              open(f'shards_in/salts-{i}.jsonl', 'w').writelines(rows[i::16])
+          print(f'prepared {len(rows)} unique replay jobs across 16 runners')
           "
 
       - uses: actions/upload-artifact@v4
@@ -160,12 +183,13 @@ jobs:
   parse_and_upload:
     needs: salts
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
     env:
+      PYTHONUNBUFFERED: "1"
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
       HF_DATASET_REPO: ${{ secrets.HF_DATASET_REPO }}
     steps:
@@ -198,39 +222,13 @@ jobs:
           name: openfive-salts
           path: shards_in
 
-      - name: Stream, parse, zstd-compress, and upload to Hugging Face
+      - name: Parallel extract-v2 + incremental HF upload (8 threads/runner)
         run: |
-          python -c "
-          import json, os, subprocess, urllib.request, zstandard as zstd
-          from pathlib import Path
-          os.makedirs('out_shards', exist_ok=True)
-          os.makedirs('tmp_dem', exist_ok=True)
-          comp = zstd.ZstdCompressor(level=6)
-          ok = fail = 0
-          for line in open('shards_in/salts-${{ matrix.shard }}.jsonl'):
-              r = json.loads(line)
-              mid = str(r['match_id'])
-              tag = r.get('source', 'pub')
-              dem = Path(f'tmp_dem/{mid}.dem.bz2')
-              raw = Path(f'tmp_dem/{mid}.jsonl')
-              out = Path(f'out_shards/{tag}_{mid}.jsonl.zst')
-              try:
-                  url = f\"http://replay{r['cluster']}.valve.net/570/{mid}_{r['salt']}.dem.bz2\"
-                  req = urllib.request.Request(url, headers={'User-Agent': 'openfive/0.1'})
-                  with urllib.request.urlopen(req, timeout=60) as resp, dem.open('wb') as fh:
-                      while chunk := resp.read(1 << 20):
-                          fh.write(chunk)
-                  res = subprocess.run(['parser/target/release/openfive_replay', 'extract-v2', str(dem), mid, str(raw)], check=True, capture_output=True)
-                  out.write_bytes(comp.compress(raw.read_bytes()))
-                  ok += 1
-              except Exception as e:
-                  print(f'skip {mid}: {e}')
-                  fail += 1
-              finally:
-                  for p in (dem, raw):
-                      if p.exists(): p.unlink()
-          print(f'shard ${{ matrix.shard }} done: ok={ok}, fail={fail}')
-          "
-          PRIV_FLAG=""
-          if [ "${{ inputs.private_repo }}" = "true" ]; then PRIV_FLAG="--private"; fi
-          python collector/hf_upload.py --shards-dir out_shards --repo "$HF_DATASET_REPO" $PRIV_FLAG --msg "harvest shard ${{ matrix.shard }}"
+          python collector/worker_shard.py \
+            --salts "shards_in/salts-${{ matrix.shard }}.jsonl" \
+            --parser "parser/target/release/openfive_replay" \
+            --shard-id "${{ matrix.shard }}" \
+            --workers 8 \
+            --upload-every 30 \
+            --zstd-level 3 \
+            --repo "$HF_DATASET_REPO"
