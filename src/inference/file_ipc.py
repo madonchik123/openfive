@@ -89,6 +89,7 @@ def run_loop(
     policy_fn: Callable[[dict[str, Any]], dict[str, Any]],
     poll_sec: float = 0.002,
     max_ticks: int = 0,
+    pause_fn: Callable[[], bool] | None = None,
 ) -> None:
     state_path = ipc_dir / STATE_NAME
     action_path = ipc_dir / ACTION_NAME
@@ -98,6 +99,9 @@ def run_loop(
 
     print(f"[file-ipc] watching {state_path} (poll={poll_sec*1000:.1f}ms, O(1) constant size)")
     while max_ticks <= 0 or handled < max_ticks:
+        if pause_fn is not None and pause_fn():
+            time.sleep(0.5)
+            continue
         if state_path.exists():
             try:
                 raw = state_path.read_text(encoding="utf-8")

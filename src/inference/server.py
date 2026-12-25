@@ -22,7 +22,11 @@ ROOT = Path(__file__).resolve().parents[2]
 RECORD_PATH = ROOT / "runs" / "live_records.jsonl"
 
 
-def make_handler(policy_fn: Callable[[dict[str, Any]], dict[str, Any]], lock: threading.Lock | None = None):
+def make_handler(
+    policy_fn: Callable[[dict[str, Any]], dict[str, Any]],
+    lock: threading.Lock | None = None,
+    on_http_step: Callable[[], None] | None = None,
+):
     policy_lock = lock or threading.Lock()
 
     class Handler(BaseHTTPRequestHandler):
@@ -51,6 +55,8 @@ def make_handler(policy_fn: Callable[[dict[str, Any]], dict[str, Any]], lock: th
         def do_POST(self) -> None:
             payload = self._read_json()
             if self.path == "/step":
+                if on_http_step is not None:
+                    on_http_step()
                 t0 = time.perf_counter()
                 with policy_lock:
                     action = policy_fn(payload)
@@ -90,6 +96,14 @@ def main() -> int:
         policy_fn = LivePolicy(Path(args.ckpt), Path(args.config), ROOT, device_str=args.device)
 
     policy_lock = threading.Lock()
+    last_http_ts = [0.0]
+
+    def mark_http_active() -> None:
+        last_http_ts[0] = time.monotonic()
+
+    def http_is_active() -> bool:
+        return (time.monotonic() - last_http_ts[0]) < 3.0
+
     if args.ipc_dir:
         from src.inference.file_ipc import run_loop
         ipc_dir = Path(args.ipc_dir)
@@ -103,12 +117,12 @@ def main() -> int:
         t = threading.Thread(
             target=run_loop,
             args=(ipc_dir, locked_policy),
-            kwargs={"poll_sec": args.poll_ms / 1000.0},
+            kwargs={"poll_sec": args.poll_ms / 1000.0, "pause_fn": http_is_active},
             daemon=True,
         )
         t.start()
 
-    srv = ThreadingHTTPServer((args.host, args.port), make_handler(policy_fn, policy_lock))
+    srv = ThreadingHTTPServer((args.host, args.port), make_handler(policy_fn, policy_lock, mark_http_active))
     print(f"[openfive-server] listening on http://{args.host}:{args.port} (HTTP default + optional Disk IPC)", flush=True)
     try:
         srv.serve_forever()
