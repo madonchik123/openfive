@@ -40,9 +40,11 @@ def process_one(row: dict, bin_path: str, tmp_dir: Path, out_dir: Path, z_level:
     try:
         url = f"http://replay{row['cluster']}.valve.net/570/{mid}_{row['salt']}.dem.bz2"
         req = urllib.request.Request(url, headers={"User-Agent": "openfive/0.2"})
-        with urllib.request.urlopen(req, timeout=45) as resp, dem.open("wb") as fh:
+        with urllib.request.urlopen(req, timeout=20) as resp, dem.open("wb") as fh:
             while chunk := resp.read(1 << 20):
                 fh.write(chunk)
+                if time.monotonic() - t0 > 60.0:
+                    raise TimeoutError("total download exceeded 60s")
         subprocess.run(
             [bin_path, "extract-v2", str(dem), mid, str(raw)],
             check=True,
