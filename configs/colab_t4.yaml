@@ -5,7 +5,7 @@ runtime:
   device: cuda
   precision: fp16           # T4 lacks native bf16 tensor cores
   compile: false
-  num_workers: 2
+  num_workers: 0            # true streaming generator avoids Colab 2-vCPU fork stalls
   pin_memory: true
 
 data:
