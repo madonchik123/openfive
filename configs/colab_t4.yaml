@@ -26,7 +26,7 @@ training:
 
 checkpoint:
   dir: /content/drive/MyDrive/openfive/checkpoints
-  save_every_steps: 500     # frequent atomic saves for Colab disconnect safety
+  save_every_steps: 200     # frequent atomic saves to Google Drive for Colab safety
   keep_last_full: 2
   sync_backend: gdrive
   sync_target: /content/drive/MyDrive/openfive/checkpoints

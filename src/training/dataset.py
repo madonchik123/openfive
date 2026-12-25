@@ -466,35 +466,41 @@ class TensorShardDataset(IterableDataset):
         for p in paths:
             t0 = time.monotonic()
             try:
-                data = np.load(p)
-                y_win_all = data["y_win"]
-                n_seq = len(y_win_all)
-                idxs = list(range(n_seq))
-                if self.shuffle:
-                    rng.shuffle(idxs)
-                loaded_obs = {}
-                for k in obs_keys:
-                    arr = data[k]
-                    if arr.dtype == np.float16:
-                        loaded_obs[k] = arr.astype(np.float32)
-                    elif arr.dtype == np.int16:
-                        loaded_obs[k] = arr.astype(np.int64)
-                    else:
-                        loaded_obs[k] = arr
-                lbls = {
-                    k: data[k].astype(np.int64)
-                    for k in ("y_action", "y_ab_slot", "y_item_slot", "y_target", "y_local", "y_global", "y_buy")
-                }
-                lbls["y_win"] = y_win_all.astype(np.float32)
+                with np.load(p) as data:
+                    y_win_all = data["y_win"]
+                    n_seq = len(y_win_all)
+                    idxs = list(range(n_seq))
+                    if self.shuffle:
+                        rng.shuffle(idxs)
+                    # Keep arrays compact (fp16/int16) in RAM — cast ONLY 1 sequence at a time!
+                    # Prevents Colab 12.7 GB RAM OOM on huge 2+ GB shards.
+                    obs_raw = {k: data[k] for k in obs_keys}
+                    lbl_raw = {
+                        k: data[k]
+                        for k in ("y_action", "y_ab_slot", "y_item_slot", "y_target", "y_local", "y_global", "y_buy", "y_win")
+                    }
                 emitted = 0
                 for i in idxs:
-                    if self.winning_only and lbls["y_win"][i].mean() < 0.5:
+                    if self.winning_only and float(lbl_raw["y_win"][i].mean()) < 0.5:
                         continue
-                    yield {
-                        "obs": {k: torch.from_numpy(loaded_obs[k][i]) for k in obs_keys},
-                        **{k: torch.from_numpy(lbls[k][i]) for k in lbls},
+                    obs_seq = {}
+                    for k in obs_keys:
+                        arr = obs_raw[k][i]
+                        if arr.dtype == np.float16:
+                            obs_seq[k] = torch.from_numpy(arr.astype(np.float32))
+                        elif arr.dtype == np.int16:
+                            obs_seq[k] = torch.from_numpy(arr.astype(np.int64))
+                        else:
+                            obs_seq[k] = torch.from_numpy(arr.copy())
+                    lbl_seq = {
+                        k: torch.from_numpy(
+                            lbl_raw[k][i].astype(np.float32 if k == "y_win" else np.int64)
+                        )
+                        for k in lbl_raw
                     }
+                    yield {"obs": obs_seq, **lbl_seq}
                     emitted += 1
+                del obs_raw, lbl_raw
                 print(f"[data-bin] {p.name}: {emitted} seqs in {time.monotonic() - t0:.2f}s", flush=True)
             except Exception as exc:
                 print(f"[data-bin] skipping {p.name}: {exc}", flush=True)

@@ -173,7 +173,7 @@ def main() -> int:
     ap.add_argument("--winning-only", action="store_true")
     ap.add_argument("--max-steps", type=int, default=0)
     ap.add_argument("--max-shards", type=int, default=0, help="Optional cap on shards (0 = all)")
-    ap.add_argument("--stream-batch", type=int, default=20, help="Shards downloaded per rolling window when streaming from HF")
+    ap.add_argument("--stream-batch", type=int, default=5, help="Shards downloaded per rolling window when streaming from HF")
     args = ap.parse_args()
 
     cfg = load_config(args.config)
