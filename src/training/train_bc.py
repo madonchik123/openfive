@@ -76,7 +76,7 @@ def resolve_shards(
         return (local[:max_shards] if max_shards > 0 else local), [], hf_repo, False
     if hf_repo:
         for prefix in (prefer_prefix, "tensors/"):
-            remote_bin = list_shards(hf_repo, prefix=prefix, suffix=".npz")
+            remote_bin = [f for f in list_shards(hf_repo, prefix=prefix, suffix=".npz") if not f.endswith(".tmp.npz")]
             if remote_bin:
                 if max_shards > 0:
                     remote_bin = remote_bin[:max_shards]
@@ -376,8 +376,16 @@ def main() -> int:
             win = remote_shards[start_i : start_i + stream_batch]
             cache_root.mkdir(parents=True, exist_ok=True)
             print(f"[data] fetching window {start_i}..{start_i + len(win) - 1} ({len(win)} shards) -> {cache_root}")
-            active_shards = [download_shard(hf_repo, rel, cache_dir=str(cache_root)).resolve() for rel in win]
+            active_shards = []
+            for rel in win:
+                try:
+                    active_shards.append(download_shard(hf_repo, rel, cache_dir=str(cache_root)).resolve())
+                except Exception as exc:
+                    print(f"[data] skipping bad/incomplete shard {rel}: {exc}", flush=True)
             next_shard_idx = start_i + len(win)
+            if not active_shards:
+                cursor.shard_idx = next_shard_idx if next_shard_idx < total_shards else 0
+                continue
         else:
             active_shards = local_shards[cursor.shard_idx % len(local_shards) :]
             next_shard_idx = len(local_shards)

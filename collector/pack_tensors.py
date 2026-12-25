@@ -61,7 +61,7 @@ def pack_one(
             return False, "0 sequences"
         arrays = {k: np.stack(v, axis=0) for k, v in buf.items()}
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = out_path.with_suffix(".tmp.npz")
+        tmp = out_path.parent.parent / f"{out_path.stem}.tmp"
         if compress:
             np.savez_compressed(tmp, **arrays)
         else:
