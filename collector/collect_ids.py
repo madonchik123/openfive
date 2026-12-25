@@ -48,30 +48,40 @@ def load_skip(paths: list[str]) -> set[str]:
 def collect_pro(count: int, min_duration: int, skip: set[str]) -> list[dict]:
     if count <= 0:
         return []
-    rows = fetch_json(f"{API}/proMatches")
     out: list[dict] = []
-    for r in rows:
-        mid = str(r.get("match_id", ""))
-        dur = int(r.get("duration") or 0)
-        if not mid or mid in skip or dur < min_duration:
-            continue
-        out.append({
-            "match_id": int(mid),
-            "source": "pro",
-            "duration": dur,
-            "start_time": r.get("start_time"),
-            "league_name": r.get("league_name"),
-            "radiant_win": r.get("radiant_win"),
-            "avg_rank_tier": 90,
-        })
-        if len(out) >= count:
+    seen: set[str] = set()
+    cursor: int | None = None
+    for _ in range(15):
+        url = f"{API}/proMatches" + (f"?less_than_match_id={cursor}" if cursor else "")
+        rows = fetch_json(url)
+        if not rows:
             break
+        cursor = min(int(r["match_id"]) for r in rows if r.get("match_id"))
+        for r in rows:
+            mid = str(r.get("match_id", ""))
+            dur = int(r.get("duration") or 0)
+            if not mid or mid in skip or mid in seen or dur < min_duration:
+                continue
+            seen.add(mid)
+            out.append({
+                "match_id": int(mid),
+                "source": "pro",
+                "duration": dur,
+                "start_time": r.get("start_time"),
+                "league_name": r.get("league_name"),
+                "radiant_win": r.get("radiant_win"),
+                "avg_rank_tier": 90,
+            })
+            if len(out) >= count:
+                return out
+        time.sleep(0.5)
     return out
 
 
 def collect_immortal(count: int, min_duration: int, min_rank: int, hours: float, skip: set[str]) -> list[dict]:
     if count <= 0:
         return []
+    limit = min(5000, max(int(count * 3), count + 500))
     sql = (
         f"select match_id, duration, start_time, avg_rank_tier, radiant_win "
         f"from public_matches "
@@ -81,7 +91,7 @@ def collect_immortal(count: int, min_duration: int, min_rank: int, hours: float,
         f"and start_time < extract(epoch from now())::int - 3600 "
         f"and start_time >= extract(epoch from now())::int - {int(hours * 3600)} "
         f"order by start_time desc "
-        f"limit {int(count * 5)}"
+        f"limit {limit}"
     )
     rows = fetch_json(f"{API}/explorer?sql={urllib.parse.quote(sql)}").get("rows", [])
     out: list[dict] = []
