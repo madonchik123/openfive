@@ -50,7 +50,16 @@ def write_action_atomic(action_path: Path, seq: int, action: dict[str, Any]) -> 
     payload = f"{seq}|{json.dumps(action, separators=(',', ':'))}|END\n"
     tmp = action_path.with_suffix(".ipc.tmp")
     tmp.write_text(payload, encoding="utf-8")
-    os.replace(tmp, action_path)
+    for _ in range(8):
+        try:
+            os.replace(tmp, action_path)
+            return
+        except PermissionError:
+            time.sleep(0.002)
+    try:
+        action_path.write_text(payload, encoding="utf-8")
+    except OSError:
+        pass
 
 
 def drain_records(ipc_dir: Path, force: bool = False) -> int:
