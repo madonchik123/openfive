@@ -635,8 +635,6 @@ local function execute_action(local_hero, action_tbl)
 		else
 			Ability.CastNoTarget(it)
 		end
-	elseif kind == "buy_item" and action_tbl.item_id then
-		Player.PrepareUnitOrders(p, Enum.UnitOrder.DOTA_UNIT_ORDER_PURCHASE_ITEM, nil, Vector(0, 0, 0), nil, issuer, local_hero)
 	elseif kind == "level_ability" and action_tbl.slot ~= nil then
 		local ab = NPC.GetAbilityByIndex(local_hero, action_tbl.slot)
 		if ab then
@@ -671,6 +669,9 @@ function script.OnUpdate()
 	if resp_seq and decoded and resp_seq > state.last_exec_seq and resp_seq >= state.seq - 1 then
 		state.last_exec_seq = resp_seq
 		state.last_action = decoded
+		if ui.debug:Get() and resp_seq % 10 == 0 then
+			log("seq=" .. tostring(resp_seq) .. " pred=" .. tostring(decoded.pred) .. " act=" .. tostring(decoded.action))
+		end
 		if ui.mode:Get() == K.MODE_CONTROL then
 			execute_action(hero, decoded)
 		end

@@ -84,6 +84,7 @@ class LivePolicy:
         self.hidden = None
         self.last_hero_id: int | None = None
         self.last_game_time: float = -1.0
+        self.last_move_pos: tuple[float, float] | None = None
         self.step_count = 0
         print(f"[live-policy] loaded {ckpt_path.name} ({sum(p.numel() for p in self.model.parameters())/1e6:.2f}M) on {self.device}", flush=True)
 
@@ -92,6 +93,7 @@ class LivePolicy:
         if hid != self.last_hero_id or game_time + 5.0 < self.last_game_time:
             self.hidden = self.model.init_hidden(1, self.device, torch.float32)
             self.last_hero_id = hid
+            self.last_move_pos = None
             print(f"[live-policy] reset LSTM state (hero_id={hid}, t={game_time:.1f}s)", flush=True)
         self.last_game_time = game_time
 
@@ -249,7 +251,9 @@ class LivePolicy:
         g_sc[2] = len(allies) * 0.25
         g_sc[3] = len(enemies) * 0.2
 
-        # Legal action mask (prevent impossible actions while stunned/silenced/no ready spells)
+        # Legal action mask:
+        #   - Never buy items (delegated to OpenDota build helper!)
+        #   - Never cast on cooldown / 0 mana / while silenced
         legal = np.zeros(NUM_ACTION_TYPES, dtype=bool)
         if me.get("stunned") or me.get("hexed"):
             legal[0] = True  # NOOP
@@ -258,6 +262,7 @@ class LivePolicy:
             legal[2] = True   # MOVE_GLOBAL
             legal[4] = True   # ATTACK_MOVE
             legal[11] = True  # STOP_HOLD
+            legal[12] = False # PURCHASE_ITEM disabled (handled by build helper)
             if enemies or nearby:
                 legal[3] = True  # ATTACK_UNIT
             if my_ready_ab_slots and not me.get("silenced"):
@@ -288,12 +293,29 @@ class LivePolicy:
 
         act_cls = int(out["action_type"][0, 0].argmax().item())
         win_p = float(torch.sigmoid(out["win_prob"][0, 0]).item())
-        loc_idx = int(out["local_offset"][0, 0].argmax().item())
+
+        # Avoid center-cell collapse (8, 8) on early checkpoints so the hero actually moves!
+        loc_logits = out["local_offset"][0, 0].clone()
+        center_idx = (LOCAL_GRID // 2) * LOCAL_GRID + (LOCAL_GRID // 2)
+        loc_logits[center_idx] = torch.finfo(loc_logits.dtype).min
+        loc_idx = int(loc_logits.argmax().item())
         glob_idx = int(out["global_grid"][0, 0].argmax().item())
         dx, dy = _grid_to_xy(loc_idx, LOCAL_GRID, LOCAL_RADIUS)
         gx, gy = _grid_to_xy(glob_idx, GLOBAL_GRID, MAP_HALF)
         tg_slot = int(out["target_unit"][0, 0].argmax().item())
         tg_id = slot_to_ent_id.get(tg_slot)
+
+        # Safety disengage guard while model is still early (step 2000):
+        # if very low HP with a healthy enemy nearby, retreat toward own fountain instead of diving.
+        my_hp_frac = float(me.get("hp", 0.0)) / max(1.0, float(me.get("max_hp", 1.0)))
+        close_threats = 0
+        for eh in enemies:
+            ep = eh.get("pos") or {}
+            ex, ey = float(ep.get("x", 0.0)), float(ep.get("y", 0.0))
+            if (ex - my_x) ** 2 + (ey - my_y) ** 2 < 900.0 ** 2 and eh.get("alive", True):
+                ehp_f = float(eh.get("hp", 0.0)) / max(1.0, float(eh.get("max_hp", 1.0)))
+                if ehp_f > my_hp_frac + 0.15:
+                    close_threats += 1
 
         self.step_count += 1
         cmd: dict[str, Any] = {
@@ -301,10 +323,18 @@ class LivePolicy:
             "pred": ACTION_NAMES[act_cls],
             "win_prob": round(win_p, 3),
         }
-        if act_cls == 1:  # MOVE_OFFSET
-            cmd.update({"action": "move_pos", "pos": {"x": round(my_x + dx, 1), "y": round(my_y + dy, 1), "z": my_z}})
+        if my_hp_frac < 0.30 and close_threats > 0 and not (me.get("stunned") or me.get("hexed")):
+            fx, fy = (-6900.0, -6400.0) if my_team == 2 else (6900.0, 6400.0)
+            cmd.update({"action": "move_pos", "pred": "SAFETY_RETREAT", "pos": {"x": fx, "y": fy, "z": my_z}})
+        elif act_cls == 1:  # MOVE_OFFSET
+            tx, ty = round(my_x + dx, 1), round(my_y + dy, 1)
+            if self.last_move_pos is None or (tx - self.last_move_pos[0]) ** 2 + (ty - self.last_move_pos[1]) ** 2 > 120.0 ** 2:
+                self.last_move_pos = (tx, ty)
+                cmd.update({"action": "move_pos", "pos": {"x": tx, "y": ty, "z": my_z}})
         elif act_cls == 2:  # MOVE_GLOBAL
-            cmd.update({"action": "move_pos", "pos": {"x": gx, "y": gy, "z": my_z}})
+            if self.last_move_pos is None or (gx - self.last_move_pos[0]) ** 2 + (gy - self.last_move_pos[1]) ** 2 > 180.0 ** 2:
+                self.last_move_pos = (gx, gy)
+                cmd.update({"action": "move_pos", "pos": {"x": gx, "y": gy, "z": my_z}})
         elif act_cls == 3 and tg_id:  # ATTACK_UNIT
             cmd.update({"action": "attack_unit", "target_id": tg_id})
         elif act_cls == 4:  # ATTACK_MOVE
@@ -328,6 +358,6 @@ class LivePolicy:
         elif act_cls == 11:
             cmd["action"] = "hold"
 
-        if self.step_count % 15 == 1:
+        if self.step_count % 10 == 1 or cmd["pred"] == "SAFETY_RETREAT":
             print(f"[live #{self.step_count}] pred={cmd['pred']} act={cmd['action']} win={cmd['win_prob']*100:.1f}%", flush=True)
         return cmd
