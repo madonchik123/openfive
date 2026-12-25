@@ -1,0 +1,37 @@
+extends: base.yaml
+
+runtime:
+  env: colab_a100
+  device: cuda
+  precision: bf16
+  compile: false
+  num_workers: 2
+  pin_memory: true
+
+data:
+  shards_dir: /content/drive/MyDrive/openfive/shards
+  hf_dataset_repo: "madonchik123/openfive-replays"
+
+model:
+  preset: base_v3           # ~55M params: deep matchup attention + 2-layer LSTM (OpenAI-Five style)
+  entity_emb_dim: 128
+  set_hidden_dim: 256
+  attn_layers: 4
+  attn_heads: 8
+  core_hidden_dim: 2048
+  core_layers: 2
+
+training:
+  micro_batch_size: 128
+  grad_accum_steps: 2       # effective batch = 256 hero-seqs x 16 steps = 4,096 timesteps
+  lr: 2.5e-4
+  warmup_steps: 800
+  max_steps: 200000
+  activation_checkpointing: false
+
+checkpoint:
+  dir: /content/drive/MyDrive/openfive/checkpoints
+  save_every_steps: 500
+  keep_last_full: 2
+  sync_backend: gdrive
+  sync_target: /content/drive/MyDrive/openfive/checkpoints

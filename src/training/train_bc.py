@@ -1,19 +1,24 @@
-"""Smart-save, resumable Behavioral Cloning trainer for OpenFive.
+"""Smart-save, resumable Behavioral Cloning trainer for OpenFive v2/v3.
 
-Runs identically on:
-  - Kaggle 2xT4 (`configs/kaggle_2x_t4.yaml`)
-  - Google Colab T4 / A100 (`configs/colab_t4.yaml`, `configs/colab_a100.yaml`)
-  - Modal A100 (`configs/modal_a100.yaml`)
-  - Local RTX 3060 testing (`configs/local_3060.yaml`)
-
-Example:
-    python -m src.training.train_bc --config configs/kaggle_2x_t4.yaml --run-id openfive_v1 --resume
+OpenFive v3 additions:
+  - Automatically prefers `tensors_v3/*.npz` (hero-chronological + native fog labels)
+    and falls back to `tensors/*.npz` (with on-the-fly fog aug) or raw `shards/*.jsonl.zst`.
+  - Trains v3 auxiliary heads:
+      * `local_sub_offset` (2x weight on CAST_AB_POINT / USE_ITEM_POINT for Spark Wraith /
+        Hook / Blink / Ward precision!)
+      * `enemy_fog_grid` + `enemy_fog_delta` (Fog-of-War enemy tracking & intercept vector!)
+      * `macro_waypoint` (future +6 step map rotation / bounty / farming target)
+      * `death_risk` (10s survival probability to avoid suicide dives)
+  - Supports `--init-from <older_model.pt>` via OpenAI Five-style model surgery
+    (`src/training/surgery.py`) so you never lose progress across upgrades.
 """
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -31,34 +36,34 @@ from src.model.openfive import OpenFiveConfig, OpenFiveNet
 from src.training.checkpoint import CheckpointManager, DataCursor
 from src.training.dataset import ReplaySequenceDataset, TensorShardDataset
 from src.training.hf_sync import download_latest_checkpoint, download_shard, list_shards, upload_folder_to_hf
+from src.training.surgery import transfer_weights
 
 
-# Inverse-frequency-inspired action weights so rare spells/items/neutral items/purchases
-# get strong gradients instead of being drowned out by MOVE_OFFSET clicks!
 ACTION_CLASS_WEIGHTS = torch.tensor([
     1.0,  # 0: NOOP
-    1.0,  # 1: MOVE_OFFSET (very common)
-    1.5,  # 2: MOVE_GLOBAL (macro/jungle rotations)
+    1.0,  # 1: MOVE_OFFSET
+    1.5,  # 2: MOVE_GLOBAL
     1.2,  # 3: ATTACK_UNIT
     2.0,  # 4: ATTACK_MOVE
     3.0,  # 5: CAST_AB_NO_TARGET
     3.5,  # 6: CAST_AB_TARGET
-    3.0,  # 7: CAST_AB_POINT
+    3.5,  # 7: CAST_AB_POINT (Spark Wraith, Hook, Arrow, Chrono!)
     3.0,  # 8: USE_ITEM_NO_TARGET (BKB, Stick, Smoke, Neutrals)
     4.0,  # 9: USE_ITEM_TARGET (Force, Glimmer, Hex, Neutrals)
-    3.5,  # 10: USE_ITEM_POINT (Blink, TP, Wards)
+    4.0,  # 10: USE_ITEM_POINT (Blink, TP, Wards)
     1.5,  # 11: STOP_HOLD
     3.5,  # 12: PURCHASE_ITEM
     3.5,  # 13: TRAIN_ABILITY
 ], dtype=torch.float32)
 
 
-def resolve_shards(cfg: dict, cli_hf_repo: str | None, max_shards: int = 0) -> tuple[list[Path], list[str], str, bool]:
-    """Returns (local_shards, remote_hf_shard_names, hf_repo, is_binary_npz).
-
-    Automatically prefers pre-packed binary `tensors/*.npz` (~200x faster load!)
-    whenever available on Hugging Face Hub.
-    """
+def resolve_shards(
+    cfg: dict,
+    cli_hf_repo: str | None,
+    max_shards: int = 0,
+    prefer_prefix: str = "tensors_v3/",
+) -> tuple[list[Path], list[str], str, bool]:
+    """Returns (local_shards, remote_hf_shard_names, hf_repo, is_binary_npz)."""
     local_dir = Path(cfg["data"]["shards_dir"])
     local = sorted(local_dir.glob("*.npz")) if local_dir.exists() else []
     if local:
@@ -68,12 +73,13 @@ def resolve_shards(cfg: dict, cli_hf_repo: str | None, max_shards: int = 0) -> t
     if local:
         return (local[:max_shards] if max_shards > 0 else local), [], hf_repo, False
     if hf_repo:
-        remote_bin = list_shards(hf_repo, prefix="tensors/", suffix=".npz")
-        if remote_bin:
-            if max_shards > 0:
-                remote_bin = remote_bin[:max_shards]
-            print(f"[data] FAST MODE: streaming {len(remote_bin)} binary .npz tensor shard(s) from {hf_repo}!", flush=True)
-            return [], remote_bin, hf_repo, True
+        for prefix in (prefer_prefix, "tensors/"):
+            remote_bin = list_shards(hf_repo, prefix=prefix, suffix=".npz")
+            if remote_bin:
+                if max_shards > 0:
+                    remote_bin = remote_bin[:max_shards]
+                print(f"[data] FAST MODE: streaming {len(remote_bin)} binary .npz shard(s) from {hf_repo}/{prefix}", flush=True)
+                return [], remote_bin, hf_repo, True
         remote = list_shards(hf_repo)
         if max_shards > 0:
             remote = remote[:max_shards]
@@ -84,6 +90,15 @@ def resolve_shards(cfg: dict, cli_hf_repo: str | None, max_shards: int = 0) -> t
 
 def move_obs(obs: dict[str, torch.Tensor], device: torch.device) -> dict[str, torch.Tensor]:
     return {k: v.to(device, non_blocking=True) for k, v in obs.items()}
+
+
+def _lr_at_step(step: int, base_lr: float, warmup: int, max_steps: int) -> float:
+    if warmup > 0 and step < warmup:
+        return base_lr * float(step + 1) / float(warmup)
+    if max_steps <= warmup:
+        return base_lr
+    prog = min(1.0, max(0.0, float(step - warmup) / float(max_steps - warmup)))
+    return base_lr * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * prog)))
 
 
 def compute_loss(
@@ -100,7 +115,6 @@ def compute_loss(
     y_buy = batch["y_buy"]
     y_win = batch["y_win"]
 
-    # Win-weighted BC: learn from BOTH teams while up-weighting winning-team decisions
     sample_w = torch.where(y_win > 0.5, 1.0, 0.35).reshape(-1)
     ce_per = F.cross_entropy(
         out["action_type"].reshape(-1, out["action_type"].shape[-1]),
@@ -124,56 +138,111 @@ def compute_loss(
 
     y_ab = batch.get("y_ab_slot")
     if y_ab is not None and (y_ab >= 0).any():
-        loss_ab = F.cross_entropy(
+        loss = loss + 0.8 * F.cross_entropy(
             out["ability_slot"].reshape(-1, out["ability_slot"].shape[-1]),
             y_ab.reshape(-1),
             ignore_index=-100,
         )
-        loss = loss + 0.8 * loss_ab
 
     y_it = batch.get("y_item_slot")
     if y_it is not None and (y_it >= 0).any():
-        loss_it = F.cross_entropy(
+        loss = loss + 0.8 * F.cross_entropy(
             out["item_slot"].reshape(-1, out["item_slot"].shape[-1]),
             y_it.reshape(-1),
             ignore_index=-100,
         )
-        loss = loss + 0.8 * loss_it
 
     if (y_tg >= 0).any():
-        loss_tg = F.cross_entropy(
+        loss = loss + 0.6 * F.cross_entropy(
             out["target_unit"].reshape(-1, out["target_unit"].shape[-1]),
             y_tg.reshape(-1),
             ignore_index=-100,
         )
-        loss = loss + 0.6 * loss_tg
 
     if (y_buy >= 0).any():
-        loss_buy = F.cross_entropy(
+        loss = loss + 0.6 * F.cross_entropy(
             out["buy_item"].reshape(-1, out["buy_item"].shape[-1]),
             y_buy.reshape(-1),
             ignore_index=-100,
         )
-        loss = loss + 0.6 * loss_buy
+
+    # OpenFive v3: continuous sub-cell placement (2x weight on point-cast spells & items!)
+    loss_sub_val = 0.0
+    y_sub = batch.get("y_local_sub")
+    if y_sub is not None and "local_sub_offset" in out:
+        act_f = y_act
+        is_spatial = (act_f == 1) | (act_f == 4) | (act_f == 7) | (act_f == 10)
+        if is_spatial.any():
+            sw = torch.where((act_f == 7) | (act_f == 10), 2.0, 1.0) * is_spatial.float()
+            per_sub = F.smooth_l1_loss(out["local_sub_offset"], y_sub, reduction="none").mean(dim=-1)
+            loss_sub = (per_sub * sw).sum() / sw.sum().clamp_min(1.0)
+            loss = loss + 0.6 * loss_sub
+            loss_sub_val = float(loss_sub.detach().item())
+
+    # OpenFive v3: Fog-of-War enemy belief-state tracking (32x32 heatmap + intercept delta)
+    loss_fog_val = 0.0
+    y_fg = batch.get("y_enemy_fog_grid")
+    if y_fg is not None and "enemy_fog_grid" in out and (y_fg >= 0).any():
+        fg_loss = F.cross_entropy(
+            out["enemy_fog_grid"].reshape(-1, out["enemy_fog_grid"].shape[-1]),
+            y_fg.reshape(-1),
+            ignore_index=-100,
+        )
+        loss = loss + 0.35 * fg_loss
+        loss_fog_val = float(fg_loss.detach().item())
+
+    y_fm = batch.get("y_enemy_fog_mask")
+    y_fd = batch.get("y_enemy_fog_delta")
+    if y_fm is not None and y_fd is not None and "enemy_fog_delta" in out and y_fm.any():
+        per_fd = F.smooth_l1_loss(out["enemy_fog_delta"], y_fd, reduction="none").mean(dim=-1)
+        mf = y_fm.float()
+        fd_loss = (per_fd * mf).sum() / mf.sum().clamp_min(1.0)
+        loss = loss + 0.45 * fd_loss
+        loss_fog_val += float(fd_loss.detach().item())
+
+    # OpenFive v3: future macro waypoint (bounty runes, lane rotations, farming routes)
+    y_wp = batch.get("y_macro_wp")
+    if y_wp is not None and "macro_waypoint" in out and (y_wp >= 0).any():
+        loss = loss + 0.2 * F.cross_entropy(
+            out["macro_waypoint"].reshape(-1, out["macro_waypoint"].shape[-1]),
+            y_wp.reshape(-1),
+            ignore_index=-100,
+        )
+
+    # OpenFive v3: 10-second death risk prediction (stops suicide dives!)
+    loss_dth_val = 0.0
+    y_dth = batch.get("y_death_10s")
+    if y_dth is not None and "death_risk" in out and (y_dth >= 0.0).any():
+        dm = (y_dth >= 0.0).float()
+        per_d = F.binary_cross_entropy_with_logits(out["death_risk"], y_dth.clamp_min(0.0), reduction="none")
+        d_loss = (per_d * dm).sum() / dm.sum().clamp_min(1.0)
+        loss = loss + 0.25 * d_loss
+        loss_dth_val = float(d_loss.detach().item())
 
     return loss, {
         "loss": float(loss.detach().item()),
         "act": float(loss_act.detach().item()),
         "loc": float(loss_loc.detach().item()),
         "win": float(loss_win.detach().item()),
+        "fog": loss_fog_val,
+        "sub": loss_sub_val,
+        "dth": loss_dth_val,
     }
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", required=True)
-    ap.add_argument("--run-id", default="openfive_v1")
+    ap.add_argument("--run-id", default="openfive_v3")
     ap.add_argument("--hf-repo", default=None)
+    ap.add_argument("--prefer-prefix", default="tensors_v3/")
+    ap.add_argument("--init-from", default=None, help="Optional v2 model.pt for surgery warm-start")
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--winning-only", action="store_true")
     ap.add_argument("--max-steps", type=int, default=0)
-    ap.add_argument("--max-shards", type=int, default=0, help="Optional cap on shards (0 = all)")
-    ap.add_argument("--stream-batch", type=int, default=5, help="Shards downloaded per rolling window when streaming from HF")
+    ap.add_argument("--max-shards", type=int, default=0)
+    ap.add_argument("--stream-batch", type=int, default=5)
+    ap.add_argument("--no-fog-aug-v2", action="store_true")
     args = ap.parse_args()
 
     cfg = load_config(args.config)
@@ -194,6 +263,8 @@ def main() -> int:
         item_feat_dim=vocab.item_feat_dim,
         entity_emb_dim=int(cfg["model"]["entity_emb_dim"]),
         set_hidden_dim=int(cfg["model"]["set_hidden_dim"]),
+        attn_layers=int(cfg["model"].get("attn_layers", 2)),
+        attn_heads=int(cfg["model"].get("attn_heads", 4)),
         core_type=str(cfg["model"]["core_type"]),
         core_hidden_dim=int(cfg["model"]["core_hidden_dim"]),
         core_layers=int(cfg["model"]["core_layers"]),
@@ -201,11 +272,20 @@ def main() -> int:
     )
     model = OpenFiveNet(m_cfg, vocab.hero_features, vocab.ability_features, vocab.item_features).to(device)
     n_params = sum(p.numel() for p in model.parameters())
-    print(f"[train] run={args.run_id} device={device} amp={use_amp}({cfg['runtime']['precision']}) params={n_params/1e6:.2f}M hash={c_hash}")
+    print(f"[train] run={args.run_id} device={device} amp={use_amp}({cfg['runtime']['precision']}) params={n_params/1e6:.2f}M hash={c_hash}", flush=True)
 
+    if args.init_from and not args.resume:
+        src_state = torch.load(args.init_from, map_location=device, weights_only=True)
+        rep = transfer_weights(src_state, model)
+        n_exact = sum(1 for v in rep.values() if v == "exact")
+        n_new = sum(1 for v in rep.values() if v == "new")
+        print(f"[surgery] warm-started from {args.init_from}: exact={n_exact} new={n_new} total={len(rep)}", flush=True)
+
+    base_lr = float(cfg["training"]["lr"])
+    warmup_steps = int(cfg["training"].get("warmup_steps", 500))
     opt = torch.optim.AdamW(
         model.parameters(),
-        lr=float(cfg["training"]["lr"]),
+        lr=base_lr,
         weight_decay=float(cfg["training"]["weight_decay"]),
     )
     scaler = torch.amp.GradScaler("cuda", enabled=(use_amp and amp_dtype == torch.float16))
@@ -229,8 +309,14 @@ def main() -> int:
         if loaded is not None:
             cursor = loaded
             print(f"[ckpt] resumed at step={cursor.global_step} epoch={cursor.epoch} shard={cursor.shard_idx}")
+        elif args.init_from:
+            src_state = torch.load(args.init_from, map_location=device, weights_only=True)
+            rep = transfer_weights(src_state, model)
+            print(f"[surgery] no checkpoint to resume; warm-started from {args.init_from} ({sum(1 for v in rep.values() if v == 'exact')} exact)")
 
-    local_shards, remote_shards, hf_repo, is_bin = resolve_shards(cfg, hf_repo, max_shards=args.max_shards)
+    local_shards, remote_shards, hf_repo, is_bin = resolve_shards(
+        cfg, hf_repo, max_shards=args.max_shards, prefer_prefix=args.prefer_prefix
+    )
     if not local_shards and not remote_shards:
         print("[train] ERROR: no shards found locally or on HF Hub!", file=sys.stderr)
         return 1
@@ -246,8 +332,6 @@ def main() -> int:
     grad_clip = float(cfg["training"]["grad_clip"])
     label_smooth = float(cfg["action_heads"]["label_smoothing"])
     stream_batch = max(1, int(args.stream_batch))
-    # Always keep the rolling HF shard cache on fast local temp disk (never Google Drive FUSE!)
-    import tempfile
     cache_root = Path(tempfile.gettempdir()) / "openfive_hf_cache"
 
     model.train()
@@ -277,9 +361,7 @@ def main() -> int:
             win = remote_shards[start_i : start_i + stream_batch]
             cache_root.mkdir(parents=True, exist_ok=True)
             print(f"[data] fetching window {start_i}..{start_i + len(win) - 1} ({len(win)} shards) -> {cache_root}")
-            active_shards = [download_shard(hf_repo, rel, cache_dir=str(cache_root)) for rel in win]
-            # Resolve symlinks to actual downloaded files so cleanup never leaves broken links
-            active_shards = [p.resolve() for p in active_shards]
+            active_shards = [download_shard(hf_repo, rel, cache_dir=str(cache_root)).resolve() for rel in win]
             next_shard_idx = start_i + len(win)
         else:
             active_shards = local_shards[cursor.shard_idx % len(local_shards) :]
@@ -292,6 +374,7 @@ def main() -> int:
                 shuffle=True,
                 start_shard=0,
                 seed=int(cfg["seed"]) + cursor.epoch + cursor.shard_idx,
+                fog_aug_v2=not args.no_fog_aug_v2,
             )
         else:
             ds = ReplaySequenceDataset(
@@ -302,6 +385,7 @@ def main() -> int:
                 shuffle=True,
                 start_shard=0,
                 seed=int(cfg["seed"]) + cursor.epoch + cursor.shard_idx,
+                simulate_fog=True,
             )
         num_workers = int(cfg["runtime"].get("num_workers", 0)) if len(active_shards) >= 2 else 0
         dl_kwargs = {
@@ -331,6 +415,10 @@ def main() -> int:
             if accum_i % grad_accum != 0:
                 continue
 
+            cur_lr = _lr_at_step(cursor.global_step, base_lr, warmup_steps, max_steps)
+            for pg in opt.param_groups:
+                pg["lr"] = cur_lr
+
             scaler.unscale_(opt)
             torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
             scaler.step(opt)
@@ -343,8 +431,9 @@ def main() -> int:
                 print(
                     f"[step {cursor.global_step}/{max_steps}] "
                     f"loss={last_metrics['loss']:.4f} act={last_metrics['act']:.4f} "
-                    f"loc={last_metrics['loc']:.4f} win={last_metrics['win']:.4f} "
-                    f"elapsed={elapsed:.1f}s",
+                    f"loc={last_metrics['loc']:.4f} fog={last_metrics['fog']:.3f} "
+                    f"sub={last_metrics['sub']:.3f} dth={last_metrics['dth']:.3f} "
+                    f"win={last_metrics['win']:.4f} lr={cur_lr:.2e} elapsed={elapsed:.1f}s",
                     flush=True,
                 )
 
@@ -358,7 +447,6 @@ def main() -> int:
                 break
 
         if remote_shards:
-            # Remove processed shards from rolling cache so Colab/Kaggle disk stays tiny!
             for p in active_shards:
                 try:
                     p.unlink(missing_ok=True)

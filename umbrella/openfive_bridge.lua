@@ -346,6 +346,7 @@ local localization = qLocalization.new({
 		of_mode_control = "Control",
 		of_gear_extra = "Extra",
 		of_debug = "Debug log",
+		of_draw_fog = "Draw fog preds",
 		of_key = "Toggle key",
 		of_bind_name = "OpenFive Bridge",
 	},
@@ -358,6 +359,7 @@ local localization = qLocalization.new({
 		of_mode_control = "Управление",
 		of_gear_extra = "Дополнительно",
 		of_debug = "Отладка",
+		of_draw_fog = "Показывать туман",
 		of_key = "Клавиша",
 		of_bind_name = "OpenFive Bridge",
 	},
@@ -387,6 +389,8 @@ local state = {
 	last_exec_seq = 0,
 	last_action = nil,
 	ipc_dir = nil,
+	hero_mem = {},
+	font = nil,
 }
 
 do
@@ -400,6 +404,7 @@ do
 	ui.mode = g_main:Combo("of_mode", { "of_mode_shadow", "of_mode_record", "of_mode_control" }, K.MODE_SHADOW)
 	local g_gear = ui.enable:Gear("of_gear_extra")
 	ui.debug = g_gear:Switch("of_debug", false, "\u{f188}")
+	ui.draw_fog = g_gear:Switch("of_draw_fog", true, "\u{f06e}")
 
 	ui.key = g_main:Bind("of_key", Enum.ButtonCode.KEY_NONE, "\u{f11c}")
 	ui.key:Properties(L("of_bind_name"))
@@ -410,6 +415,7 @@ local function refresh_disabled()
 	ui.mode:Disabled(not on)
 	ui.key:Disabled(not on)
 	ui.debug:Disabled(not on)
+	ui.draw_fog:Disabled(not on)
 end
 
 ui.enable:SetCallback(refresh_disabled, true)
@@ -426,6 +432,7 @@ local function clear_match()
 	state.seq = 0
 	state.last_exec_seq = 0
 	state.last_action = nil
+	state.hero_mem = {}
 end
 
 local function ipc_path(filename)
@@ -529,17 +536,65 @@ local function encode_items(hero)
 	return out
 end
 
-local function encode_unit(unit, team, include_kit)
+local function clone_list_with_cd_decay(list, dt_fog)
+	if not list then return {} end
+	local out = {}
+	for i = 1, #list do
+		local src = list[i]
+		local cd_now = math.max(0, (src.cd or 0) - dt_fog)
+		out[i] = {
+			slot = src.slot,
+			name = src.name,
+			level = src.level,
+			cd = cd_now,
+			mc = src.mc,
+			charges = src.charges,
+			ready = cd_now <= 0 and (src.level == nil or src.level > 0),
+		}
+	end
+	return out
+end
+
+local function encode_unit(unit, team, include_kit, gt)
 	local pos = Entity.GetAbsOrigin(unit)
+	local _, yaw = Entity.GetRotationPYR(unit)
+	local speed = NPC.GetMoveSpeed(unit) or 0
+	local is_running = NPC.IsRunning(unit) and true or false
+	local id = Entity.GetIndex(unit)
+	local vx, vy = 0, 0
+	local prev = state.hero_mem[id]
+	if include_kit and prev and gt and gt > prev.seen_at then
+		local dt = gt - prev.seen_at
+		if dt <= 4.0 and Entity.IsAlive(unit) then
+			local dx = pos.x - prev.pos.x
+			local dy = pos.y - prev.pos.y
+			local spd_obs = math.sqrt(dx * dx + dy * dy) / dt
+			if spd_obs <= 1200 then
+				vx = dx / dt
+				vy = dy / dt
+			end
+		end
+	end
+
 	local u = {
-		id = Entity.GetIndex(unit),
+		id = id,
 		name = NPC.GetUnitName(unit),
 		team = Entity.GetTeamNum(unit),
 		is_ally = Entity.GetTeamNum(unit) == team,
+		visible = true,
+		dormant = false,
+		time_since_seen = 0,
 		hp = Entity.GetHealth(unit),
 		max_hp = Entity.GetMaxHealth(unit),
 		mana = NPC.GetMana(unit),
 		max_mana = NPC.GetMaxMana(unit),
+		level = NPC.GetCurrentLevel(unit),
+		attack_range = NPC.GetAttackRange(unit),
+		yaw = yaw or 0,
+		move_speed = speed,
+		is_moving = is_running or (vx * vx + vy * vy > 225),
+		vx = vx,
+		vy = vy,
 		pos = vec_to_table(pos),
 		alive = Entity.IsAlive(unit),
 		stunned = NPC.IsStunned(unit),
@@ -554,35 +609,97 @@ local function encode_unit(unit, team, include_kit)
 	if include_kit then
 		u.abilities = encode_abilities(unit)
 		u.items = encode_items(unit)
+		u.recent_damage = Hero.GetRecentDamage(unit) or 0
+		if gt then
+			state.hero_mem[id] = {
+				seen_at = gt,
+				pos = { x = pos.x, y = pos.y, z = pos.z },
+				snap = u,
+			}
+		end
 	end
 	return u
 end
 
+local function encode_dormant_hero(unit, team, gt)
+	local id = Entity.GetIndex(unit)
+	local mem = state.hero_mem[id]
+	local alive = Entity.IsAlive(unit)
+	if not mem then
+		return nil
+	end
+	local dt_fog = math.max(0, gt - mem.seen_at)
+	local base = mem.snap
+	return {
+		id = id,
+		name = base.name,
+		team = base.team,
+		is_ally = base.team == team,
+		visible = false,
+		dormant = true,
+		time_since_seen = dt_fog,
+		hp = alive and base.hp or 0,
+		max_hp = base.max_hp,
+		mana = base.mana,
+		max_mana = base.max_mana,
+		level = base.level,
+		attack_range = base.attack_range,
+		yaw = base.yaw,
+		move_speed = base.move_speed,
+		is_moving = alive and base.is_moving or false,
+		vx = alive and base.vx or 0,
+		vy = alive and base.vy or 0,
+		pos = { x = mem.pos.x, y = mem.pos.y, z = mem.pos.z },
+		alive = alive,
+		stunned = false,
+		silenced = false,
+		hexed = false,
+		rooted = false,
+		disarmed = false,
+		debuff_immune = false,
+		invisible = false,
+		invulnerable = false,
+		abilities = clone_list_with_cd_decay(base.abilities, dt_fog),
+		items = clone_list_with_cd_decay(base.items, dt_fog),
+		recent_damage = 0,
+	}
+end
+
 local function build_snapshot(local_hero)
+	local gt = GameRules.GetGameTime()
 	local team = Entity.GetTeamNum(local_hero)
 	local hero_pos = Entity.GetAbsOrigin(local_hero)
 	local heroes = {}
 	for _, h in ipairs(Heroes.GetAll()) do
-		if h and not Entity.IsDormant(h) then
-			heroes[#heroes + 1] = encode_unit(h, team, true)
+		if h then
+			if not Entity.IsDormant(h) and (Entity.IsSameTeam(h, local_hero) or NPC.IsVisible(h)) then
+				heroes[#heroes + 1] = encode_unit(h, team, true, gt)
+			else
+				local mem_u = encode_dormant_hero(h, team, gt)
+				if mem_u then
+					heroes[#heroes + 1] = mem_u
+				end
+			end
 		end
 	end
 	local nearby = {}
 	for _, npc in ipairs(NPCs.InRadius(hero_pos, K.NEAR_RADIUS, team, Enum.TeamType.TEAM_BOTH, false, true)) do
 		if npc and not Entity.IsDormant(npc) and Entity.IsAlive(npc) then
-			nearby[#nearby + 1] = encode_unit(npc, team, false)
+			nearby[#nearby + 1] = encode_unit(npc, team, false, gt)
 			if #nearby >= 48 then break end
 		end
 	end
 	local p = Players.GetLocal()
 	local gold = p and Player.GetTotalGold(p) or 0
+	local is_night = (math.floor(math.max(0, gt) / 300) % 2) == 1
 	return {
-		v = 2,
+		v = 3,
 		tick = state.seq,
-		game_time = GameRules.GetGameTime(),
+		game_time = gt,
+		is_night = is_night,
 		team = team,
 		gold = gold,
-		self = encode_unit(local_hero, team, true),
+		self = encode_unit(local_hero, team, true, gt),
 		heroes = heroes,
 		nearby = nearby,
 	}
@@ -701,6 +818,34 @@ function script.OnPrepareUnitOrders(data)
 	}
 	append_line(K.RECORD_FILE, JSON:encode(event))
 	return true
+end
+
+function script.OnDraw()
+	if not ui.enable:Get() or not ui.draw_fog:Get() then return end
+	local act = state.last_action
+	if not act or not act.fog_preds then return end
+	if not state.font then
+		state.font = Render.LoadFont("Arial", 0, 600)
+	end
+	local c_fill = Color(255, 110, 40, 170)
+	local c_line = Color(255, 170, 60, 140)
+	local c_txt = Color(255, 240, 210, 230)
+	for _, fp in ipairs(act.fog_preds) do
+		if fp.pred_x and fp.pred_y and fp.last_x and fp.last_y then
+			local p_last, vis1 = Render.WorldToScreen(Vector(fp.last_x, fp.last_y, 128))
+			local p_pred, vis2 = Render.WorldToScreen(Vector(fp.pred_x, fp.pred_y, 128))
+			if vis1 and vis2 then
+				Render.Line(p_last, p_pred, c_line, 2)
+			end
+			if vis2 then
+				Render.FilledCircle(p_pred, 8, c_fill)
+				if state.font then
+					local label = (fp.name or "fog") .. string.format(" %.1fs", fp.dt or 0)
+					Render.Text(state.font, 12, label, Vec2(p_pred.x + 10, p_pred.y - 6), c_txt)
+				end
+			end
+		end
+	end
 end
 
 function script.OnGameEnd()

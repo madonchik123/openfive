@@ -1,20 +1,24 @@
-"""Live Neural Policy wrapper for OpenFive File IPC (RTX 3060 CUDA).
+"""Live Neural Policy wrapper for OpenFive v2/v3 File IPC (RTX 3060 CUDA).
 
-Loads a trained OpenFiveNet checkpoint (e.g., colab_v2_small_2k/model.pt), keeps
-persistent LSTM hidden state across live Dota 2 ticks, encodes live Umbrella Lua
-v2 JSON snapshots, applies legal-action masking, and decodes concrete Umbrella
-commands (move_pos, attack_unit, attack_move, cast_ability, use_item, hold, etc.).
+OpenFive v3 additions:
+  - Encodes full v3 hero features: visible/dormant flag, time_since_seen, velocity (vx, vy),
+    move_speed, is_moving, freshness decay, yaw, level, attack_range, is_night, and
+    minimap channel 8 decaying last-seen enemy ghost!
+  - Uses `local_sub_offset` to refine MOVE_OFFSET, ATTACK_MOVE, CAST_AB_POINT (Arc Warden
+    Spark Wraith / Hook / Arrow / Chrono), and USE_ITEM_POINT (Blink / Wards / Force)
+    to exact sub-cell world coordinates.
+  - Emits `fog_preds` for every currently-fogged alive enemy hero so `openfive_bridge.lua`
+    can visualize the LSTM's live chase/intercept belief state in-game!
+  - Loads both v2 and v3 checkpoints cleanly (`strict=False` with clear status log).
 """
 from __future__ import annotations
 
 import math
-import time
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import torch
-import torch.nn.functional as F
 
 from src.common.config import load_config
 from src.common.game_vocab import GameVocab
@@ -27,6 +31,7 @@ from src.model.openfive import (
     MAP_CHANNELS,
     NUM_ABILITY_SLOTS,
     NUM_ACTION_TYPES,
+    NUM_ENEMY_SLOTS,
     NUM_HERO_SLOTS,
     NUM_ITEM_SLOTS,
     NUM_OTHER_UNITS,
@@ -34,7 +39,14 @@ from src.model.openfive import (
     OpenFiveConfig,
     OpenFiveNet,
 )
-from src.training.dataset import LOCAL_RADIUS, MAP_HALF, _item_slot_idx
+from src.training.dataset import (
+    FOG_MAX_SUPERVISE_SEC,
+    LOCAL_RADIUS,
+    LOG_60,
+    MAP_HALF,
+    _item_slot_idx,
+    local_grid_sub_to_xy,
+)
 
 ACTION_NAMES = (
     "NOOP", "MOVE_OFFSET", "MOVE_GLOBAL", "ATTACK_UNIT", "ATTACK_MOVE",
@@ -66,6 +78,8 @@ class LivePolicy:
             item_feat_dim=self.vocab.item_feat_dim,
             entity_emb_dim=int(self.cfg["model"]["entity_emb_dim"]),
             set_hidden_dim=int(self.cfg["model"]["set_hidden_dim"]),
+            attn_layers=int(self.cfg["model"].get("attn_layers", 2)),
+            attn_heads=int(self.cfg["model"].get("attn_heads", 4)),
             core_type=str(self.cfg["model"]["core_type"]),
             core_hidden_dim=int(self.cfg["model"]["core_hidden_dim"]),
             core_layers=int(self.cfg["model"]["core_layers"]),
@@ -78,7 +92,10 @@ class LivePolicy:
             self.vocab.item_features,
         ).to(self.device)
         state = torch.load(ckpt_path, map_location=self.device, weights_only=True)
-        self.model.load_state_dict(state)
+        incompat = self.model.load_state_dict(state, strict=False)
+        self.is_v3_ckpt = len(incompat.missing_keys) == 0
+        if incompat.missing_keys:
+            print(f"[live-policy] loaded legacy v2 ckpt (new v3 heads uninitialized: {len(incompat.missing_keys)} tensors)", flush=True)
         self.model.eval()
 
         self.hidden = None
@@ -86,7 +103,11 @@ class LivePolicy:
         self.last_game_time: float = -1.0
         self.last_move_pos: tuple[float, float] | None = None
         self.step_count = 0
-        print(f"[live-policy] loaded {ckpt_path.name} ({sum(p.numel() for p in self.model.parameters())/1e6:.2f}M) on {self.device}", flush=True)
+        print(
+            f"[live-policy] loaded {ckpt_path.name} ({sum(p.numel() for p in self.model.parameters())/1e6:.2f}M) "
+            f"v3={self.is_v3_ckpt} on {self.device}",
+            flush=True,
+        )
 
     def _reset_if_needed(self, self_unit: dict[str, Any], game_time: float) -> None:
         hid = self_unit.get("id")
@@ -103,6 +124,7 @@ class LivePolicy:
             return {"action": "noop", "reason": "dead_or_missing"}
 
         gt = float(snapshot.get("game_time", 0.0))
+        is_night = bool(snapshot.get("is_night", (int(max(0.0, gt) // 300) % 2) == 1))
         my_team = int(snapshot.get("team", me.get("team", 2)))
         self._reset_if_needed(me, gt)
 
@@ -123,13 +145,18 @@ class LivePolicy:
         minimap = np.zeros((MAP_CHANNELS, 16, 16), dtype=np.float32)
 
         slot_to_ent_id: dict[int, int] = {}
+        fogged_enemies: list[tuple[int, dict[str, Any], float, float, float]] = []
         my_ready_ab_slots: list[int] = []
         my_ready_it_slots: list[int] = []
         my_raw_it_slots: dict[int, int] = {}
 
-        def fill_hero(slot: int, u: dict[str, Any], ch_map: int, is_self: bool = False) -> None:
+        def fill_hero(slot: int, u: dict[str, Any], ch_map: int, is_self: bool = False, is_enemy: bool = False) -> None:
             uid = int(u.get("id", 0))
-            slot_to_ent_id[slot] = uid
+            is_vis = bool(u.get("visible", not u.get("dormant", False)))
+            dt_fog = max(0.0, float(u.get("time_since_seen", 0.0)))
+            is_alive = bool(u.get("alive", True))
+            if is_vis:
+                slot_to_ent_id[slot] = uid
             name = str(u.get("name", ""))
             hero_ids[slot] = self.vocab.hero_to_idx.get(name, 0)
             hero_mask[slot] = True
@@ -138,20 +165,35 @@ class LivePolicy:
             hp, max_hp = float(u.get("hp", 0.0)), max(1.0, float(u.get("max_hp", 1.0)))
             mp, max_mp = float(u.get("mana", 0.0)), max(1.0, float(u.get("max_mana", 1.0)))
             t_num = int(u.get("team", my_team))
+            yaw = math.radians(float(u.get("yaw", 0.0)))
+            vx = float(u.get("vx", 0.0))
+            vy = float(u.get("vy", 0.0))
+            spd = float(u.get("move_speed", math.hypot(vx, vy)))
+            mov = 1.0 if u.get("is_moving", spd > 15.0) else 0.0
 
-            hero_sc[slot, 0] = hp / max_hp
+            hero_sc[slot, 0] = (hp / max_hp) if is_alive else 0.0
             hero_sc[slot, 1] = mp / max_mp
             hero_sc[slot, 2] = hx / MAP_HALF
             hero_sc[slot, 3] = hy / MAP_HALF
             hero_sc[slot, 4] = max(-4.0, min(4.0, (hx - my_x) / LOCAL_RADIUS))
             hero_sc[slot, 5] = max(-4.0, min(4.0, (hy - my_y) / LOCAL_RADIUS))
-            hero_sc[slot, 6] = 0.4
-            hero_sc[slot, 8] = 0.5
-            hero_sc[slot, 9] = 1.0 if u.get("alive", True) else 0.0
+            hero_sc[slot, 6] = float(u.get("level", 12)) / 30.0
+            hero_sc[slot, 8] = float(u.get("attack_range", 400)) / 800.0
+            hero_sc[slot, 9] = 1.0 if is_alive else 0.0
             hero_sc[slot, 10] = 1.0 if t_num == my_team else -1.0
+            hero_sc[slot, 11] = math.cos(yaw)
+            hero_sc[slot, 12] = math.sin(yaw)
             if is_self:
                 hero_sc[slot, 14] = math.log1p(max(0.0, float(snapshot.get("gold", 0.0)))) / math.log1p(15000.0)
-            # Status flags
+            # OpenFive v3 fog & velocity features (slots 17..23)
+            hero_sc[slot, 17] = 1.0 if is_vis else 0.0
+            hero_sc[slot, 18] = min(1.0, math.log1p(dt_fog) / LOG_60)
+            hero_sc[slot, 19] = max(-2.0, min(2.0, vx / 600.0))
+            hero_sc[slot, 20] = max(-2.0, min(2.0, vy / 600.0))
+            hero_sc[slot, 21] = min(2.0, spd / 550.0)
+            hero_sc[slot, 22] = mov
+            hero_sc[slot, 23] = math.exp(-dt_fog / 5.0) if is_alive else 0.0
+
             if u.get("stunned"):
                 hero_sc[slot, 24] = 1.0
             if u.get("silenced"):
@@ -171,7 +213,11 @@ class LivePolicy:
 
             mx = min(15, max(0, int((hx + MAP_HALF) / (2.0 * MAP_HALF) * 16)))
             my = min(15, max(0, int((hy + MAP_HALF) / (2.0 * MAP_HALF) * 16)))
-            minimap[ch_map, my, mx] += 1.0
+            if is_vis:
+                minimap[ch_map, my, mx] += 1.0
+            elif is_enemy and is_alive and dt_fog <= FOG_MAX_SUPERVISE_SEC:
+                minimap[8, my, mx] += math.exp(-dt_fog / 6.0)
+                fogged_enemies.append((slot - 5, u, hx, hy, dt_fog))
 
             for ab in u.get("abilities") or []:
                 aslot = int(ab.get("slot", -1))
@@ -179,14 +225,14 @@ class LivePolicy:
                     aname = str(ab.get("name", ""))
                     aid = self.vocab.ability_to_idx.get(aname, 0)
                     alvl = float(ab.get("level", 0))
-                    cd = float(ab.get("cd", 0.0))
+                    cd = max(0.0, float(ab.get("cd", 0.0)))
                     mc = float(ab.get("mc", 0.0))
                     ready = bool(ab.get("ready", False))
                     ab_ids[slot, aslot] = aid
                     ab_mask[slot, aslot] = aid > 0
                     ab_dyn[slot, aslot, 0] = alvl * 0.25
                     ab_dyn[slot, aslot, 1] = min(1.0, cd / 120.0)
-                    ab_dyn[slot, aslot, 2] = 1.0 if ready else 0.0
+                    ab_dyn[slot, aslot, 2] = 1.0 if (ready and alvl > 0 and mp >= mc) else 0.0
                     ab_dyn[slot, aslot, 3] = min(1.0, mc * 0.002)
                     if is_self and ready and alvl > 0 and mp >= mc:
                         my_ready_ab_slots.append(aslot)
@@ -197,7 +243,7 @@ class LivePolicy:
                 if 0 <= isl < NUM_ITEM_SLOTS:
                     iname = str(it.get("name", ""))
                     iid = self.vocab.item_to_idx.get(iname[5:] if iname.startswith("item_") else iname, 0)
-                    cd = float(it.get("cd", 0.0))
+                    cd = max(0.0, float(it.get("cd", 0.0)))
                     ch = float(it.get("charges", 0))
                     ready = bool(it.get("ready", False))
                     it_ids[slot, isl] = iid
@@ -216,10 +262,11 @@ class LivePolicy:
         my_id = int(me.get("id", -1))
         allies = [h for h in heroes if int(h.get("team", -1)) == my_team and int(h.get("id", -2)) != my_id][:4]
         enemies = [h for h in heroes if int(h.get("team", -1)) != my_team][:5]
+        visible_enemies = [h for h in enemies if bool(h.get("visible", not h.get("dormant", False)))]
         for i, ah in enumerate(allies, start=1):
             fill_hero(i, ah, 1)
         for i, eh in enumerate(enemies, start=5):
-            fill_hero(i, eh, 2)
+            fill_hero(i, eh, 2, is_enemy=True)
 
         unit_kinds = np.zeros(NUM_OTHER_UNITS, dtype=np.int64)
         unit_sc = np.zeros((NUM_OTHER_UNITS, UNIT_SCALAR_DIM), dtype=np.float32)
@@ -241,6 +288,7 @@ class LivePolicy:
             unit_sc[ui, 5] = max(-4.0, min(4.0, (uy - my_y) / LOCAL_RADIUS))
             unit_sc[ui, 9] = 1.0 if npc.get("alive", True) else 0.0
             unit_sc[ui, 10] = 1.0 if ut == my_team else (-1.0 if ut in (2, 3) else 0.0)
+            unit_sc[ui, 17] = 1.0
             mx = min(15, max(0, int((ux + MAP_HALF) / (2.0 * MAP_HALF) * 16)))
             my = min(15, max(0, int((uy + MAP_HALF) / (2.0 * MAP_HALF) * 16)))
             minimap[6 if ut in (2, 3) else 7, my, mx] += 1.0
@@ -250,21 +298,19 @@ class LivePolicy:
         g_sc[1] = 1.0 if my_team == 2 else -1.0
         g_sc[2] = len(allies) * 0.25
         g_sc[3] = len(enemies) * 0.2
+        g_sc[7] = 1.0 if is_night else 0.0
 
-        # Legal action mask:
-        #   - Never buy items (delegated to OpenDota build helper!)
-        #   - Never cast on cooldown / 0 mana / while silenced
         legal = np.zeros(NUM_ACTION_TYPES, dtype=bool)
         if me.get("stunned") or me.get("hexed"):
-            legal[0] = True  # NOOP
+            legal[0] = True
         else:
-            legal[1] = True   # MOVE_OFFSET
-            legal[2] = True   # MOVE_GLOBAL
-            legal[4] = True   # ATTACK_MOVE
-            legal[11] = True  # STOP_HOLD
-            legal[12] = False # PURCHASE_ITEM disabled (handled by build helper)
-            if enemies or nearby:
-                legal[3] = True  # ATTACK_UNIT
+            legal[1] = True
+            legal[2] = True
+            legal[4] = True
+            legal[11] = True
+            legal[12] = False  # build helper owns item buying
+            if visible_enemies or nearby:
+                legal[3] = True
             if my_ready_ab_slots and not me.get("silenced"):
                 legal[5] = legal[6] = legal[7] = True
             if my_ready_it_slots:
@@ -293,23 +339,47 @@ class LivePolicy:
 
         act_cls = int(out["action_type"][0, 0].argmax().item())
         win_p = float(torch.sigmoid(out["win_prob"][0, 0]).item())
+        death_p = float(torch.sigmoid(out["death_risk"][0, 0]).item())
 
-        # Avoid center-cell collapse (8, 8) on early checkpoints so the hero actually moves!
         loc_logits = out["local_offset"][0, 0].clone()
-        center_idx = (LOCAL_GRID // 2) * LOCAL_GRID + (LOCAL_GRID // 2)
-        loc_logits[center_idx] = torch.finfo(loc_logits.dtype).min
+        if not self.is_v3_ckpt:
+            # Guard center-cell collapse only for legacy v2 ckpts
+            center_idx = (LOCAL_GRID // 2) * LOCAL_GRID + (LOCAL_GRID // 2)
+            loc_logits[center_idx] = torch.finfo(loc_logits.dtype).min
         loc_idx = int(loc_logits.argmax().item())
+        if self.is_v3_ckpt and "local_sub_offset" in out:
+            sub = out["local_sub_offset"][0, 0].cpu().numpy()
+            dx, dy = local_grid_sub_to_xy(loc_idx, float(sub[0]), float(sub[1]), LOCAL_GRID)
+        else:
+            dx, dy = local_grid_sub_to_xy(loc_idx, 0.0, 0.0, LOCAL_GRID)
+        dx, dy = round(dx, 1), round(dy, 1)
+
         glob_idx = int(out["global_grid"][0, 0].argmax().item())
-        dx, dy = _grid_to_xy(loc_idx, LOCAL_GRID, LOCAL_RADIUS)
         gx, gy = _grid_to_xy(glob_idx, GLOBAL_GRID, MAP_HALF)
         tg_slot = int(out["target_unit"][0, 0].argmax().item())
         tg_id = slot_to_ent_id.get(tg_slot)
 
-        # Safety disengage guard while model is still early (step 2000):
-        # if very low HP with a healthy enemy nearby, retreat toward own fountain instead of diving.
+        # Build live Fog-of-War enemy intercept predictions for overlay / chasing
+        fog_preds: list[dict[str, Any]] = []
+        if self.is_v3_ckpt and fogged_enemies and "enemy_fog_delta" in out:
+            deltas = out["enemy_fog_delta"][0, 0].cpu().numpy()
+            for eslot, eh, lx, ly, dt_f in fogged_enemies:
+                if 0 <= eslot < NUM_ENEMY_SLOTS:
+                    px = round(lx + float(deltas[eslot, 0]) * LOCAL_RADIUS, 1)
+                    py = round(ly + float(deltas[eslot, 1]) * LOCAL_RADIUS, 1)
+                    short = str(eh.get("name", "enemy")).replace("npc_dota_hero_", "")
+                    fog_preds.append({
+                        "name": short,
+                        "last_x": round(lx, 1),
+                        "last_y": round(ly, 1),
+                        "pred_x": max(-MAP_HALF, min(MAP_HALF, px)),
+                        "pred_y": max(-MAP_HALF, min(MAP_HALF, py)),
+                        "dt": round(dt_f, 1),
+                    })
+
         my_hp_frac = float(me.get("hp", 0.0)) / max(1.0, float(me.get("max_hp", 1.0)))
         close_threats = 0
-        for eh in enemies:
+        for eh in visible_enemies:
             ep = eh.get("pos") or {}
             ex, ey = float(ep.get("x", 0.0)), float(ep.get("y", 0.0))
             if (ex - my_x) ** 2 + (ey - my_y) ** 2 < 900.0 ** 2 and eh.get("alive", True):
@@ -322,27 +392,30 @@ class LivePolicy:
             "action": "noop",
             "pred": ACTION_NAMES[act_cls],
             "win_prob": round(win_p, 3),
+            "death_risk": round(death_p, 3),
         }
+        if fog_preds:
+            cmd["fog_preds"] = fog_preds
+
         if my_hp_frac < 0.30 and close_threats > 0 and not (me.get("stunned") or me.get("hexed")):
             fx, fy = (-6900.0, -6400.0) if my_team == 2 else (6900.0, 6400.0)
             cmd.update({"action": "move_pos", "pred": "SAFETY_RETREAT", "pos": {"x": fx, "y": fy, "z": my_z}})
-        elif act_cls == 1:  # MOVE_OFFSET
+        elif act_cls == 1:
             tx, ty = round(my_x + dx, 1), round(my_y + dy, 1)
-            if self.last_move_pos is None or (tx - self.last_move_pos[0]) ** 2 + (ty - self.last_move_pos[1]) ** 2 > 120.0 ** 2:
+            if self.last_move_pos is None or (tx - self.last_move_pos[0]) ** 2 + (ty - self.last_move_pos[1]) ** 2 > 100.0 ** 2:
                 self.last_move_pos = (tx, ty)
                 cmd.update({"action": "move_pos", "pos": {"x": tx, "y": ty, "z": my_z}})
-        elif act_cls == 2:  # MOVE_GLOBAL
+        elif act_cls == 2:
             fx, fy = (-6900.0, -6400.0) if my_team == 2 else (6900.0, 6400.0)
             in_own_fountain = (gx - fx) ** 2 + (gy - fy) ** 2 < 1600.0 ** 2
             if my_hp_frac > 0.80 and in_own_fountain:
-                # Don't yo-yo back into fountain at full HP on early checkpoints
                 pass
             elif self.last_move_pos is None or (gx - self.last_move_pos[0]) ** 2 + (gy - self.last_move_pos[1]) ** 2 > 180.0 ** 2:
                 self.last_move_pos = (gx, gy)
                 cmd.update({"action": "move_pos", "pos": {"x": gx, "y": gy, "z": my_z}})
-        elif act_cls == 3 and tg_id:  # ATTACK_UNIT
+        elif act_cls == 3 and tg_id:
             cmd.update({"action": "attack_unit", "target_id": tg_id})
-        elif act_cls == 4:  # ATTACK_MOVE
+        elif act_cls == 4:
             cmd.update({"action": "attack_move", "pos": {"x": round(my_x + dx, 1), "y": round(my_y + dy, 1), "z": my_z}})
         elif act_cls in (5, 6, 7) and my_ready_ab_slots:
             ab_logits = out["ability_slot"][0, 0].cpu().numpy()
@@ -365,5 +438,6 @@ class LivePolicy:
 
         if self.step_count % 10 == 1 or cmd["pred"] == "SAFETY_RETREAT":
             pos_str = f" ({cmd['pos']['x']:.0f},{cmd['pos']['y']:.0f})" if "pos" in cmd else ""
-            print(f"[live #{self.step_count}] pred={cmd['pred']} act={cmd['action']}{pos_str} win={cmd['win_prob']*100:.1f}%", flush=True)
+            fog_str = f" fog={len(fog_preds)}" if fog_preds else ""
+            print(f"[live #{self.step_count}] pred={cmd['pred']} act={cmd['action']}{pos_str}{fog_str} win={cmd['win_prob']*100:.1f}%", flush=True)
         return cmd

@@ -44,7 +44,15 @@ LOCAL_GRID = 17           # 17x17 = 289
 GLOBAL_GRID = 32          # 32x32 = 1024
 MAP_CHANNELS = 10
 GLOBAL_SCALAR_DIM = 24
-UNIT_SCALAR_DIM = 40      # hp/mp/pos/rel/lvl/atk_r/yaw/nw/gold/bb/respawn + 16 unit_state bits
+UNIT_SCALAR_DIM = 40      # 0..16 core/econ/yaw, 17..23 fog/vel (v3), 24..39 unit_state bits
+# Hero scalar indices (shared contract across dataset.py, live_policy.py, pack_tensors.py):
+#   0: hp_frac, 1: mp_frac, 2: x_norm, 3: y_norm, 4: dx_norm, 5: dy_norm,
+#   6: lvl_norm, 7: ab_pts, 8: atk_range_norm, 9: alive, 10: team_rel,
+#   11: cos_yaw, 12: sin_yaw, 13: nw_log, 14: gold_log, 15: buyback_cd, 16: respawn_t,
+#   17: is_visible (1=seen, 0=fog), 18: time_since_seen_log, 19: vx_norm, 20: vy_norm,
+#   21: move_speed_norm, 22: is_moving, 23: pos_freshness_decay,
+#   24..39: 16 DOTA_UNIT_STATE_* modifier state bits
+NUM_ENEMY_SLOTS = 5       # hero slots 5..9
 ABILITY_DYNAMIC_DIM = 8
 ITEM_DYNAMIC_DIM = 8
 NUM_HERO_SLOTS = 10       # index 0 = self, 1..4 = allies, 5..9 = enemies
@@ -230,6 +238,26 @@ class OpenFiveNet(nn.Module):
         # Item buy head projects core state into item-embedding space (shares semantics!)
         self.buy_query = nn.Linear(d_core, d_ent)
 
+        # OpenFive v3 precision placement head: continuous sub-cell residual [-0.5, +0.5]
+        # inside the winning 17x17 local_offset cell (turns ~188u grid into exact Spark Wraith /
+        # Hook / Blink / Ward coordinates!).
+        self.local_sub_offset_head = nn.Sequential(
+            nn.Linear(d_core, d_set),
+            nn.SiLU(),
+            nn.Linear(d_set, 2),
+        )
+
+        # OpenFive v3 Fog-of-War belief-state heads (predict hidden enemy location & escape vector):
+        # Factorized spatial grid basis keeps params tiny while preserving 2D map generalization.
+        fog_rank = 64
+        self.fog_enemy_query = nn.Linear(d_core, NUM_ENEMY_SLOTS * fog_rank)
+        self.fog_grid_basis = nn.Parameter(torch.randn(fog_rank, cfg.global_grid * cfg.global_grid) * 0.02)
+        self.fog_enemy_delta_head = nn.Sequential(
+            nn.Linear(d_core, d_set),
+            nn.SiLU(),
+            nn.Linear(d_set, NUM_ENEMY_SLOTS * 2),
+        )
+
         # Auxiliary multi-task heads (smart positioning, survival, Offline RL value)
         self.value_head = nn.Linear(d_core, 1)
         self.win_prob_head = nn.Linear(d_core, 1)
@@ -340,15 +368,26 @@ class OpenFiveNet(nn.Module):
         all_item_embs = self.item_sem(all_item_ids)  # (N_item, d_ent)
         buy_logits = F.linear(self.buy_query(z), all_item_embs)
 
+        # OpenFive v3 precision sub-cell offset (bounded to [-0.5, 0.5] cell widths)
+        local_sub = torch.tanh(self.local_sub_offset_head(z)) * 0.5
+
+        # OpenFive v3 Fog-of-War enemy belief heads
+        fog_q = self.fog_enemy_query(z).reshape(BT, NUM_ENEMY_SLOTS, -1)
+        fog_pos_logits = torch.matmul(fog_q, self.fog_grid_basis)  # (BT, 5, 1024)
+        fog_delta = self.fog_enemy_delta_head(z).reshape(BT, NUM_ENEMY_SLOTS, 2)
+
         out = {
             "action_type": action_logits.reshape(B, T, -1),
             "ability_slot": self.ability_slot_head(z).reshape(B, T, -1),
             "item_slot": self.item_slot_head(z).reshape(B, T, -1),
             "target_unit": target_logits.reshape(B, T, -1),
             "local_offset": self.local_offset_head(z).reshape(B, T, -1),
+            "local_sub_offset": local_sub.reshape(B, T, 2),
             "global_grid": self.global_grid_head(z).reshape(B, T, -1),
             "level_ability": self.level_ability_head(z).reshape(B, T, -1),
             "buy_item": buy_logits.reshape(B, T, -1),
+            "enemy_fog_grid": fog_pos_logits.reshape(B, T, NUM_ENEMY_SLOTS, -1),
+            "enemy_fog_delta": fog_delta.reshape(B, T, NUM_ENEMY_SLOTS, 2),
             "value": self.value_head(z).reshape(B, T),
             "win_prob": self.win_prob_head(z).reshape(B, T),
             "death_risk": self.death_risk_head(z).reshape(B, T),

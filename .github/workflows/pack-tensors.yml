@@ -1,5 +1,6 @@
 # Pre-packs .jsonl.zst replay shards on Hugging Face into ultra-fast binary .npz tensor shards.
-# Drops Colab / Kaggle data loading from ~33s/shard -> ~0.1s/shard (~20x faster GPU training!).
+# OpenFive v3: hero-chronological sequences, Fog-of-War simulation & labels, sub-cell precision,
+# compressed output (~10-15x smaller than uncompressed v2!).
 name: OpenFive Pack Tensors
 
 on:
@@ -8,6 +9,9 @@ on:
       limit_per_worker:
         description: "Optional cap per worker (0 = pack all)"
         default: "0"
+      out_prefix:
+        description: "HF destination folder (tensors_v3 keeps legacy v2 safe)"
+        default: "tensors_v3"
 
 concurrency:
   group: openfive-pack
@@ -39,6 +43,7 @@ jobs:
         run: |
           python collector/pack_tensors.py \
             --repo "$HF_DATASET_REPO" \
+            --out-prefix "${{ inputs.out_prefix || 'tensors_v3' }}" \
             --shard-idx "${{ matrix.worker }}" \
             --num-shards 16 \
             --workers 2 \
