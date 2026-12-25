@@ -205,7 +205,9 @@ def main() -> int:
     grad_clip = float(cfg["training"]["grad_clip"])
     label_smooth = float(cfg["action_heads"]["label_smoothing"])
     stream_batch = max(1, int(args.stream_batch))
-    cache_root = Path(cfg["data"]["shards_dir"]) / ".hf_cache"
+    # Always keep the rolling HF shard cache on fast local temp disk (never Google Drive FUSE!)
+    import tempfile
+    cache_root = Path(tempfile.gettempdir()) / "openfive_hf_cache"
 
     model.train()
     opt.zero_grad(set_to_none=True)
@@ -233,8 +235,10 @@ def main() -> int:
             start_i = cursor.shard_idx % len(remote_shards)
             win = remote_shards[start_i : start_i + stream_batch]
             cache_root.mkdir(parents=True, exist_ok=True)
-            print(f"[data] fetching window {start_i}..{start_i + len(win) - 1} ({len(win)} shards)")
+            print(f"[data] fetching window {start_i}..{start_i + len(win) - 1} ({len(win)} shards) -> {cache_root}")
             active_shards = [download_shard(hf_repo, rel, cache_dir=str(cache_root)) for rel in win]
+            # Resolve symlinks to actual downloaded files so cleanup never leaves broken links
+            active_shards = [p.resolve() for p in active_shards]
             next_shard_idx = start_i + len(win)
         else:
             active_shards = local_shards[cursor.shard_idx % len(local_shards) :]
