@@ -1,0 +1,80 @@
+project: openfive
+schema_version: v1
+seed: 42
+
+data:
+  tick_interval: 4          # 30 TPS / 4 = 7.5 Hz (~133 ms, matches OpenAI Five)
+  respect_fog_of_war: true
+  max_nearby_units: 24
+  max_projectiles: 12
+  map_grid_size: 16
+  offset_grid_size: 17      # local relative offset grid
+  global_grid_size: 32      # TP / ward global grid
+  shards_dir: data/shards
+  mappings_dir: data/mappings
+
+model:
+  preset: nano              # nano | small | base | full
+  entity_emb_dim: 64
+  set_hidden_dim: 128
+  core_type: lstm           # lstm | transformer
+  core_hidden_dim: 512
+  core_layers: 1
+  cross_hero_pool_frac: 0.25
+  dropout: 0.05
+
+action_heads:
+  types:
+    - noop
+    - move_offset
+    - attack_unit
+    - attack_move
+    - cast_ability
+    - use_item
+    - use_tp
+    - stop_hold
+    - buy_item
+    - level_ability
+    - pickup_rune
+  use_legal_mask: true
+  label_smoothing: 0.02
+
+training:
+  stage: bc                 # bc | awr | ppo
+  tbptt_len: 16             # matches OpenAI Five unroll window
+  optimizer: adamw
+  lr: 3.0e-4
+  weight_decay: 0.01
+  grad_clip: 1.0
+  warmup_steps: 500
+  max_steps: 100000
+
+rewards:
+  # Reference weights from OpenAI Five arXiv:1912.06680 Appendix G
+  gold_gained: 0.006
+  xp_gained: 0.002
+  tower_t1: 2.25
+  tower_t2: 3.0
+  tower_t3: 4.5
+  tower_t4: 2.25
+  killed_hero: -0.6
+  hero_death: -1.0
+  time_decay_per_10min: 0.6
+  team_spirit_start: 0.3
+  team_spirit_end: 1.0
+
+checkpoint:
+  dir: checkpoints
+  atomic_write: true
+  save_every_steps: 1000
+  keep_last_full: 2
+  keep_best: true
+  save_milestone_every: 10000
+  sync_backend: none        # none | gdrive | hf_hub
+  sync_target: ""
+
+inference:
+  host: 127.0.0.1
+  port: 17555
+  runtime: onnx             # onnx | torch
+  decision_interval_sec: 0.133

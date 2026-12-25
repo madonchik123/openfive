@@ -1,0 +1,194 @@
+# OpenFive Cloud Replay Harvester (0 GB used on local PC)
+#
+# Reuses the battle-tested dc-build-brain pattern:
+#   1. Auto-refreshes Webshare proxies from secrets.OPENFIVE_PROXY_URL
+#   2. Samples recent pro + Immortal match IDs from OpenDota
+#   3. Fetches replay salts via dc-build-brain's GC bot (secrets.STEAM_REFRESH_TOKENS_*)
+#   4. Streams .dem.bz2 -> Rust openfive_replay extract -> zstd (.jsonl.zst) -> deletes raw
+#   5. Uploads compact shards straight to Hugging Face Hub (secrets.HF_TOKEN + HF_DATASET_REPO)
+#
+# Required GitHub Secrets:
+#   OPENFIVE_PROXY_URL        (Webshare auto-updating download URL)
+#   STEAM_REFRESH_TOKENS_1..N (same packed secrets as dc-build-brain)
+#   HF_TOKEN                  (Hugging Face write token)
+#   HF_DATASET_REPO           (e.g. madonchik123/openfive-replays)
+name: OpenFive Harvest
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      pro_count:
+        description: "Pro tournament matches to sample"
+        default: "20"
+      immortal_count:
+        description: "High-MMR Immortal pub matches to sample"
+        default: "180"
+      hours:
+        description: "Lookback window in hours for public matches"
+        default: "24"
+      private_repo:
+        description: "Keep Hugging Face dataset private (100 GB free)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: openfive-harvest
+  cancel-in-progress: false
+
+jobs:
+  salts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      OPENFIVE_PROXY_URL: ${{ secrets.OPENFIVE_PROXY_URL }}
+      STEAM_REFRESH_TOKENS_1: ${{ secrets.STEAM_REFRESH_TOKENS_1 }}
+      STEAM_REFRESH_TOKENS_2: ${{ secrets.STEAM_REFRESH_TOKENS_2 }}
+      STEAM_REFRESH_TOKENS_3: ${{ secrets.STEAM_REFRESH_TOKENS_3 }}
+      STEAM_REFRESH_TOKENS_4: ${{ secrets.STEAM_REFRESH_TOKENS_4 }}
+      STEAM_REFRESH_TOKENS_5: ${{ secrets.STEAM_REFRESH_TOKENS_5 }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check out dc-build-brain salt bot (private/public token compatible)
+        uses: actions/checkout@v4
+        with:
+          repository: madonchik123/dc-build-brain
+          path: dc_brain_bot
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Refresh Webshare proxies
+        run: |
+          mkdir -p data/secrets
+          python collector/refresh_proxies.py --force
+          cp data/secrets/proxies.txt dc_brain_bot/bot/.proxies
+
+      - name: Collect pro & Immortal match IDs
+        run: |
+          python collector/collect_ids.py \
+            --out data/ids/batch.txt \
+            --pro "${{ inputs.pro_count || '20' }}" \
+            --immortal "${{ inputs.immortal_count || '180' }}" \
+            --hours "${{ inputs.hours || '24' }}"
+
+      - name: Fetch replay salts
+        working-directory: dc_brain_bot/bot
+        run: |
+          npm ci --omit=dev
+          node salts.js "$GITHUB_WORKSPACE/data/ids/batch.txt" "$GITHUB_WORKSPACE/data/salts/batch.jsonl" \
+            --proxies --concurrency 12 --inflight 4 \
+            --account-daily 100 --ip-daily 500 --accounts-per-ip 4 \
+            --minutes 60
+
+      - name: Split salts into 4 shards
+        run: |
+          mkdir -p shards_in
+          python -c "
+          import json
+          meta = {str(json.loads(l)['match_id']): json.loads(l).get('source','pub') for l in open('data/ids/batch.meta.jsonl') if l.strip()}
+          rows = []
+          for l in open('data/salts/batch.jsonl'):
+              if not l.strip(): continue
+              r = json.loads(l)
+              if r.get('salt') and r.get('replay_state', 0) == 0:
+                  r['source'] = meta.get(str(r['match_id']), 'pub')
+                  rows.append(json.dumps(r, separators=(',', ':')) + '\n')
+          for i in range(4):
+              open(f'shards_in/salts-{i}.jsonl', 'w').writelines(rows[i::4])
+          print(f'prepared {len(rows)} replay jobs')
+          "
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openfive-salts
+          path: shards_in/
+          retention-days: 2
+
+  parse_and_upload:
+    needs: salts
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    env:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      HF_DATASET_REPO: ${{ secrets.HF_DATASET_REPO }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check out vendored source2-demo from dc-build-brain
+        uses: actions/checkout@v4
+        with:
+          repository: madonchik123/dc-build-brain
+          path: dc_brain_src
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: parser
+
+      - name: Build Linux openfive_replay extractor
+        run: |
+          sed -i 's|C:/Scripts/dc_brain/parser/vendor/source2-demo|../dc_brain_src/parser/vendor/source2-demo|g' parser/Cargo.toml
+          cargo build --release --manifest-path parser/Cargo.toml
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python deps
+        run: pip install -q zstandard huggingface_hub
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: openfive-salts
+          path: shards_in
+
+      - name: Stream, parse, zstd-compress, and upload to Hugging Face
+        run: |
+          python -c "
+          import json, os, subprocess, urllib.request, zstandard as zstd
+          from pathlib import Path
+          os.makedirs('out_shards', exist_ok=True)
+          os.makedirs('tmp_dem', exist_ok=True)
+          comp = zstd.ZstdCompressor(level=6)
+          ok = fail = 0
+          for line in open('shards_in/salts-${{ matrix.shard }}.jsonl'):
+              r = json.loads(line)
+              mid = str(r['match_id'])
+              tag = r.get('source', 'pub')
+              dem = Path(f'tmp_dem/{mid}.dem.bz2')
+              raw = Path(f'tmp_dem/{mid}.jsonl')
+              out = Path(f'out_shards/{tag}_{mid}.jsonl.zst')
+              try:
+                  url = f\"http://replay{r['cluster']}.valve.net/570/{mid}_{r['salt']}.dem.bz2\"
+                  req = urllib.request.Request(url, headers={'User-Agent': 'openfive/0.1'})
+                  with urllib.request.urlopen(req, timeout=60) as resp, dem.open('wb') as fh:
+                      while chunk := resp.read(1 << 20):
+                          fh.write(chunk)
+                  res = subprocess.run(['parser/target/release/openfive_replay', 'extract', str(dem), mid, str(raw)], check=True, capture_output=True)
+                  out.write_bytes(comp.compress(raw.read_bytes()))
+                  ok += 1
+              except Exception as e:
+                  print(f'skip {mid}: {e}')
+                  fail += 1
+              finally:
+                  for p in (dem, raw):
+                      if p.exists(): p.unlink()
+          print(f'shard ${{ matrix.shard }} done: ok={ok}, fail={fail}')
+          "
+          PRIV_FLAG=""
+          if [ "${{ inputs.private_repo }}" = "true" ]; then PRIV_FLAG="--private"; fi
+          python collector/hf_upload.py --shards-dir out_shards --repo "$HF_DATASET_REPO" $PRIV_FLAG --msg "harvest shard ${{ matrix.shard }}"

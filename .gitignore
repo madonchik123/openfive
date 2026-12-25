@@ -1,0 +1,52 @@
+# Secrets & credentials (never commit)
+.env
+.env.*
+*.secret
+*.key
+data/secrets/
+.refresh_token
+.refresh_tokens
+.tokens.json
+.proxies
+.proxies*
+accounts.txt
+accounts.txt.*
+budget.json
+.budget.json
+health.json
+.health.json
+
+# Raw replays & parsed data
+*.dem
+*.dem.bz2
+*.dem.zst
+*.part
+data/salts/
+data/shards/
+data/replays/
+data/raw/
+
+# Checkpoints, exports, logs
+checkpoints/
+runs/
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.onnx
+*.parquet
+*.npz
+!data/mappings/vocab_v1.npz
+*.jsonl
+*.jsonl.gz
+
+# Build & tool caches
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+node_modules/
+parser/target/
+.ipynb_checkpoints/
+.DS_Store
+Thumbs.db

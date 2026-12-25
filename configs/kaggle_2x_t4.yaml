@@ -1,0 +1,33 @@
+extends: base.yaml
+
+runtime:
+  env: kaggle_2x_t4
+  device: cuda
+  precision: fp16           # T4 Turing tensor cores excel at fp16
+  compile: false
+  num_workers: 4
+  pin_memory: true
+
+model:
+  preset: small             # 2 x T4 = 32 GB total VRAM easily fits Small/Base
+  entity_emb_dim: 96
+  set_hidden_dim: 192
+  core_hidden_dim: 1024
+  core_layers: 1
+
+data:
+  shards_dir: /kaggle/tmp/openfive_shards
+  hf_dataset_repo: ""       # set via --hf-repo or HF_DATASET_REPO secret
+
+training:
+  micro_batch_size: 64
+  grad_accum_steps: 4       # effective batch = 256 sequences x 16 steps = 4,096 timesteps
+  activation_checkpointing: false
+  max_steps: 50000
+
+checkpoint:
+  dir: /kaggle/working/checkpoints
+  save_every_steps: 500     # frequent atomic saves + HF sync for 12h session limit
+  keep_last_full: 2
+  sync_backend: hf_hub
+  sync_target: ""           # defaults to HF_DATASET_REPO

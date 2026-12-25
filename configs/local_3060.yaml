@@ -1,0 +1,19 @@
+extends: base.yaml
+
+runtime:
+  env: local_rtx3060
+  device: cuda
+  precision: fp16           # fast on RTX 3060 Ampere tensor cores
+  compile: false
+  num_workers: 4
+  pin_memory: true
+
+training:
+  micro_batch_size: 32
+  grad_accum_steps: 8       # effective batch = 256 sequences x 16 steps = 4,096 timesteps
+  activation_checkpointing: false
+
+checkpoint:
+  save_every_steps: 1000
+  keep_last_full: 2
+  sync_backend: none

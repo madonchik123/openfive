@@ -1,0 +1,24 @@
+extends: base.yaml
+
+runtime:
+  env: colab_t4
+  device: cuda
+  precision: fp16           # T4 lacks native bf16 tensor cores
+  compile: false
+  num_workers: 2
+  pin_memory: true
+
+data:
+  shards_dir: /content/drive/MyDrive/openfive/shards
+
+training:
+  micro_batch_size: 64
+  grad_accum_steps: 4       # effective batch = 256 sequences x 16 steps = 4,096 timesteps
+  activation_checkpointing: false
+
+checkpoint:
+  dir: /content/drive/MyDrive/openfive/checkpoints
+  save_every_steps: 500     # frequent atomic saves for Colab disconnect safety
+  keep_last_full: 2
+  sync_backend: gdrive
+  sync_target: /content/drive/MyDrive/openfive/checkpoints

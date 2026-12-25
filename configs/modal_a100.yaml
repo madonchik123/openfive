@@ -1,0 +1,33 @@
+extends: base.yaml
+
+runtime:
+  env: modal_a100
+  device: cuda
+  precision: bf16
+  compile: true
+  num_workers: 4
+  pin_memory: true
+
+model:
+  preset: base
+  entity_emb_dim: 128
+  set_hidden_dim: 256
+  core_hidden_dim: 2048
+  core_layers: 1
+
+data:
+  shards_dir: /vol/openfive/shards
+  hf_dataset_repo: ""
+
+training:
+  micro_batch_size: 128
+  grad_accum_steps: 4
+  activation_checkpointing: true
+  max_steps: 100000
+
+checkpoint:
+  dir: /vol/openfive/checkpoints
+  save_every_steps: 1000
+  keep_last_full: 2
+  sync_backend: hf_hub
+  sync_target: ""

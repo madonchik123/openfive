@@ -1,0 +1,578 @@
+local qLocalization = (function()
+	local lib = {}
+
+	local a = function(...)
+		return ...
+	end
+
+	local state = {
+		lang = Menu.Find("SettingsHidden", "", "", "", "Main", "Language"),
+		instances = {},
+	}
+
+	local setters = {
+		ToolTip = "tooltip",
+	}
+
+	local helpers
+	do
+		helpers = {
+			resolve = a(function(root, path)
+				if type(path) ~= "string" or path == "" or path:sub(1, 1) == "." or path:sub(-1) == "." or path:find("..", 1, true) then
+					return nil
+				end
+
+				for key in path:gmatch("[^.]+") do
+					if type(root) ~= "table" then
+						return nil
+					end
+
+					root = root[key]
+				end
+
+				if type(root) == "string" then return root end
+				return nil
+			end),
+
+			is_object = a(function(value)
+				return type(value) == "table" or type(value) == "userdata"
+			end),
+
+			has_method = a(function(object, name)
+				return helpers.is_object(object) and type(object[name]) == "function"
+			end),
+
+			is_menu_object = a(function(value)
+				return helpers.has_method(value, "Name") and helpers.has_method(value, "Type")
+			end),
+
+			is_list = a(function(value)
+				if type(value) ~= "table" or #value == 0 then
+					return false
+				end
+
+				for i = 1, #value do
+					if type(value[i]) ~= "string" then
+						return false
+					end
+				end
+
+				return true
+			end),
+
+			is_indexed_list = a(function(object)
+				return helpers.has_method(object, "List") and not helpers.has_method(object, "ListEnabled")
+			end),
+		}
+	end
+
+	function lib.new(translations)
+		local languages = {}
+
+		for i, name in ipairs(state.lang and state.lang:List() or {}) do
+			local code = name:match("%a+")
+			if code then languages[i - 1] = code end
+		end
+
+		local localization = {
+			translations = translations,
+			languages = languages,
+			objects = {},
+			targets = setmetatable({}, { __mode = "k" }),
+		}
+
+		local methods
+		do
+			methods = {
+				get_language = a(function(language_index)
+					if language_index == nil and state.lang then
+						language_index = state.lang:Get()
+					end
+
+					local code = localization.languages[language_index]
+					if not code then return "en" end
+					if localization.translations[code] then return code end
+					code = code:lower()
+					if localization.translations[code] then return code end
+					code = code:sub(1, 2)
+					return localization.translations[code] and code or "en"
+				end),
+
+				localize = a(function(path, language_index)
+					if type(path) ~= "string" then
+						return path
+					end
+
+					local language = methods.get_language(language_index)
+
+					return helpers.resolve(localization.translations[language], path)
+						or helpers.resolve(localization.translations.en, path)
+						or path
+				end),
+
+				has = a(function(path)
+					if type(path) ~= "string" or path == "" then return false end
+					for _, dictionary in pairs(localization.translations) do
+						if helpers.resolve(dictionary, path) ~= nil then return true end
+					end
+					return false
+				end),
+
+				localize_items = a(function(items, language_index)
+					local result, localized = {}, false
+
+					for i = 1, #items do
+						local value = items[i]
+
+						if methods.has(value) then
+							result[i] = methods.localize(value, language_index)
+							localized = true
+						else
+							result[i] = value
+						end
+					end
+
+					return result, localized
+				end),
+
+				apply = a(function(object, kind, path, language_index)
+					if kind == "label" then
+						if methods.has(path) then
+							object:ForceLocalization(methods.localize(path, language_index))
+						end
+					elseif kind == "tooltip" then
+						object:ToolTip(methods.localize(path, language_index))
+					elseif kind == "items" then
+						local value = object:Get()
+
+						object:Update((methods.localize_items(path, language_index)))
+						object:Set(value)
+					end
+				end),
+
+				track = a(function(object, kind, path, apply_now)
+					local record = localization.objects[object]
+
+					if path == nil then
+						if record then
+							record[kind] = nil
+							if next(record) == nil then localization.objects[object] = nil end
+						end
+						return
+					end
+
+					if record == nil then
+						record = {}
+						localization.objects[object] = record
+					end
+
+					record[kind] = path
+
+					if apply_now then
+						methods.apply(object, kind, path)
+					end
+				end),
+
+				register = a(function(object, path)
+					object = localization.targets[object] or object
+					if type(path) ~= "string" or path == "" or not helpers.has_method(object, "ForceLocalization") then
+						return
+					end
+
+					methods.track(object, "label", path, true)
+				end),
+
+				update = a(function(language_index)
+					for object, record in pairs(localization.objects) do
+						for kind, path in pairs(record) do
+							methods.apply(object, kind, path, language_index)
+						end
+					end
+				end),
+
+				wrap = a(function(target, bind_self)
+					if not helpers.is_object(target) then
+						return target
+					end
+					target = localization.targets[target] or target
+
+					local proxy
+
+					proxy = setmetatable({}, {
+						__index = function(_, key)
+							local member = target[key]
+
+							if type(member) ~= "function" then
+								return member
+							end
+
+							return function(...)
+								local args = table.pack(...)
+
+								if bind_self and args[1] == proxy then
+									table.move(args, 2, args.n, 1)
+									args[args.n] = nil
+									args.n = args.n - 1
+								end
+
+								if key == "Switch" and args.n < 2 then
+									args[2] = false
+									args.n = 2
+								end
+
+								local name_path, item_paths, setter_path
+								local update_items = key == "Update" and helpers.is_indexed_list(target)
+
+								if setters[key] then
+									if methods.has(args[1]) then
+										setter_path = args[1]
+										args[1] = methods.localize(args[1])
+									end
+								else
+									local name_index = bind_self and 1 or args.n
+
+									if methods.has(args[name_index]) then
+										name_path = args[name_index]
+									end
+
+									local items_index
+
+									if key == "Combo" then
+										items_index = 2
+									elseif update_items then
+										items_index = 1
+									end
+
+									if items_index ~= nil and helpers.is_list(args[items_index]) then
+										local items, localized = methods.localize_items(args[items_index])
+
+										if localized then
+											item_paths = table.move(args[items_index], 1, #items, 1, {})
+											args[items_index] = items
+										end
+									end
+								end
+
+								local results
+
+								if bind_self then
+									results = table.pack(member(target, table.unpack(args, 1, args.n)))
+								else
+									results = table.pack(member(table.unpack(args, 1, args.n)))
+								end
+
+								if setters[key] and args.n > 0 then
+									methods.track(target, setters[key], setter_path, false)
+								elseif update_items and args.n > 0 then
+									methods.track(target, "items", item_paths, false)
+									item_paths = nil
+								end
+
+								for i = 1, results.n do
+									local result = results[i]
+
+									if helpers.is_menu_object(result) then
+										if name_path then
+											methods.register(result, name_path)
+										end
+
+										if item_paths then
+											methods.track(result, "items", item_paths, false)
+											item_paths = nil
+										end
+
+										results[i] = methods.wrap(result, true)
+									end
+								end
+
+								if item_paths then
+									methods.track(target, "items", item_paths, false)
+								end
+
+								return table.unpack(results, 1, results.n)
+							end
+						end,
+
+						__newindex = function(_, key, value)
+							target[key] = value
+						end,
+					})
+
+					localization.targets[proxy] = target
+					return proxy
+				end),
+			}
+		end
+
+		state.instances[methods] = true
+
+		return {
+			GetLanguage = methods.get_language,
+
+			Get = methods.localize,
+			Localize = methods.localize,
+
+			Update = methods.update,
+			Register = methods.register,
+
+			Wrap = methods.wrap,
+
+			WrapLibrary = function(library)
+				return methods.wrap(library, false)
+			end,
+		}
+	end
+
+	if state.lang then
+		state.lang:SetCallback(function(this)
+			local language_index = this:Get()
+
+			for methods in pairs(state.instances) do
+				methods.update(language_index)
+			end
+		end, true)
+	end
+
+	return lib
+end)()
+
+local localization = qLocalization.new({
+	en = {
+		of_group_main = "Main",
+		of_enable = "Enable",
+		of_mode = "Mode",
+		of_mode_shadow = "Shadow",
+		of_mode_record = "Record",
+		of_mode_control = "Control",
+		of_gear_extra = "Extra",
+		of_debug = "Debug log",
+		of_key = "Toggle key",
+		of_bind_name = "OpenFive Bridge",
+	},
+	ru = {
+		of_group_main = "Основное",
+		of_enable = "Включить",
+		of_mode = "Режим",
+		of_mode_shadow = "Тень",
+		of_mode_record = "Запись",
+		of_mode_control = "Управление",
+		of_gear_extra = "Дополнительно",
+		of_debug = "Отладка",
+		of_key = "Клавиша",
+		of_bind_name = "OpenFive Bridge",
+	},
+})
+
+local JSON = require("assets.JSON")
+local UI = localization.WrapLibrary(Menu)
+local L = localization.Get
+
+local K = {
+	STEP_URL = "http://127.0.0.1:17555/step",
+	RECORD_URL = "http://127.0.0.1:17555/record",
+	STEP_INTERVAL = 0.133,
+	REQUEST_TIMEOUT = 0.25,
+	NEAR_RADIUS = 1600,
+	MODE_SHADOW = 0,
+	MODE_RECORD = 1,
+	MODE_CONTROL = 2,
+}
+
+local ui = {}
+local state = {
+	hero = nil,
+	next_step = 0,
+	in_flight = false,
+	seq = 0,
+	last_action = nil,
+}
+
+do
+	local tab = UI.Create("Scripts", "Scripts", "OpenFive Bridge")
+	tab:Icon("\u{f013}")
+
+	local page = tab:Create("Settings")
+	local g_main = page:Create("of_group_main", Enum.GroupSide.Left)
+
+	ui.enable = g_main:Switch("of_enable", false, "\u{f011}")
+	ui.mode = g_main:Combo("of_mode", { "of_mode_shadow", "of_mode_record", "of_mode_control" }, K.MODE_SHADOW)
+	local g_gear = ui.enable:Gear("of_gear_extra")
+	ui.debug = g_gear:Switch("of_debug", false, "\u{f188}")
+
+	ui.key = g_main:Bind("of_key", Enum.ButtonCode.KEY_NONE, "\u{f11c}")
+	ui.key:Properties(L("of_bind_name"))
+end
+
+local function refresh_disabled()
+	local on = ui.enable:Get()
+	ui.mode:Disabled(not on)
+	ui.key:Disabled(not on)
+	ui.debug:Disabled(not on)
+end
+
+ui.enable:SetCallback(refresh_disabled, true)
+
+local function log(text)
+	if ui.debug:Get() then
+		Log.Write("[OpenFive Bridge] " .. text)
+	end
+end
+
+local function clear_match()
+	state.hero = nil
+	state.next_step = 0
+	state.in_flight = false
+	state.seq = 0
+	state.last_action = nil
+end
+
+local function vec_to_table(v)
+	return { x = v.x, y = v.y, z = v.z }
+end
+
+local function encode_unit(unit, team)
+	local pos = Entity.GetAbsOrigin(unit)
+	return {
+		name = NPC.GetUnitName(unit),
+		team = Entity.GetTeamNum(unit),
+		is_ally = Entity.GetTeamNum(unit) == team,
+		hp = Entity.GetHealth(unit),
+		max_hp = Entity.GetMaxHealth(unit),
+		mana = NPC.GetMana(unit),
+		max_mana = NPC.GetMaxMana(unit),
+		pos = vec_to_table(pos),
+		alive = Entity.IsAlive(unit),
+	}
+end
+
+local function build_snapshot(local_hero)
+	local team = Entity.GetTeamNum(local_hero)
+	local hero_pos = Entity.GetAbsOrigin(local_hero)
+	local heroes = {}
+	for _, h in ipairs(Heroes.GetAll()) do
+		if h and not Entity.IsDormant(h) then
+			heroes[#heroes + 1] = encode_unit(h, team)
+		end
+	end
+	local nearby = {}
+	for _, npc in ipairs(NPCs.InRadius(hero_pos, K.NEAR_RADIUS, team, Enum.TeamType.TEAM_BOTH, false, true)) do
+		if npc and not Entity.IsDormant(npc) and Entity.IsAlive(npc) then
+			nearby[#nearby + 1] = encode_unit(npc, team)
+			if #nearby >= 40 then break end
+		end
+	end
+	local p = Players.GetLocal()
+	local gold = p and Player.GetTotalGold(p) or 0
+	return {
+		tick = state.seq,
+		game_time = GameRules.GetGameTime(),
+		team = team,
+		gold = gold,
+		self = encode_unit(local_hero, team),
+		heroes = heroes,
+		nearby = nearby,
+	}
+end
+
+local function execute_action(local_hero, action_tbl)
+	local p = Players.GetLocal()
+	if not p or not action_tbl then return end
+	local kind = action_tbl.action
+	if kind == "move_pos" and action_tbl.pos then
+		local v = Vector(action_tbl.pos.x, action_tbl.pos.y, action_tbl.pos.z or 0)
+		Player.PrepareUnitOrders(
+			p,
+			Enum.UnitOrder.DOTA_UNIT_ORDER_MOVE_TO_POSITION,
+			nil,
+			v,
+			nil,
+			Enum.PlayerOrderIssuer.DOTA_ORDER_ISSUER_PASSED_UNIT_ONLY,
+			local_hero
+		)
+	elseif kind == "hold" then
+		Player.HoldPosition(p, local_hero)
+	end
+end
+
+local function on_step_response(res)
+	state.in_flight = false
+	if tonumber(res.code) ~= 200 then
+		log("http " .. tostring(res.code))
+		return
+	end
+	local decoded = JSON:decode(res.response)
+	if type(decoded) ~= "table" then return end
+	if decoded.tick and decoded.tick < state.seq - 1 then return end
+	state.last_action = decoded
+	if ui.mode:Get() == K.MODE_CONTROL and state.hero then
+		execute_action(state.hero, decoded)
+	end
+end
+
+local script = {}
+
+function script.OnUpdate()
+	if ui.key:IsPressed() and not Input.IsInputCaptured() then
+		ui.enable:Set(not ui.enable:Get())
+		refresh_disabled()
+	end
+	if not ui.enable:Get() then return end
+
+	local hero = Heroes.GetLocal()
+	if not hero then
+		if state.hero then clear_match() end
+		return
+	end
+	if hero ~= state.hero then
+		clear_match()
+		state.hero = hero
+	end
+	if ui.mode:Get() == K.MODE_RECORD then return end
+	if state.in_flight then return end
+
+	local now = GameRules.GetGameTime()
+	if now < state.next_step then return end
+	state.next_step = now + K.STEP_INTERVAL
+	state.seq = state.seq + 1
+	state.in_flight = true
+
+	local payload = JSON:encode(build_snapshot(hero))
+	local sent = HTTP.Request("POST", K.STEP_URL, {
+		headers = { ["Content-Type"] = "application/json" },
+		data = payload,
+		timeout = K.REQUEST_TIMEOUT,
+	}, on_step_response)
+	if not sent then
+		state.in_flight = false
+		log("step request failed to queue")
+	end
+end
+
+function script.OnPrepareUnitOrders(data)
+	if not ui.enable:Get() then return true end
+	if ui.mode:Get() ~= K.MODE_RECORD then return true end
+	local hero = Heroes.GetLocal()
+	if not hero then return true end
+	local pos = data.position and vec_to_table(data.position) or nil
+	local event = {
+		game_time = GameRules.GetGameTime(),
+		order = data.order,
+		pos = pos,
+		queue = data.queue,
+		ability = data.ability and Ability.GetName(data.ability) or nil,
+		target = data.target and Entity.GetClassName(data.target) or nil,
+		snapshot = build_snapshot(hero),
+	}
+	HTTP.Request("POST", K.RECORD_URL, {
+		headers = { ["Content-Type"] = "application/json" },
+		data = JSON:encode(event),
+		timeout = K.REQUEST_TIMEOUT,
+	}, function() end)
+	return true
+end
+
+function script.OnGameEnd()
+	clear_match()
+end
+
+return script
