@@ -148,7 +148,8 @@ def _map_order_v1(o_type: int, ord_row: dict, my_x: float, my_y: float) -> int:
 
 
 def load_shard_records(path: Path, vocab: GameVocab, winning_only: bool = False) -> list[dict]:
-    raw = zstd.ZstdDecompressor().decompress(path.read_bytes())
+    with path.open("rb") as fh, zstd.ZstdDecompressor().stream_reader(fh) as reader:
+        raw = reader.read()
     lines = raw.decode("utf-8", errors="ignore").splitlines()
     if not lines:
         return []
@@ -419,7 +420,11 @@ class ReplaySequenceDataset(IterableDataset):
             paths = list(paths)
             rng.shuffle(paths)
         for p in paths:
-            recs = load_shard_records(p, self.vocab, winning_only=self.winning_only)
+            try:
+                recs = load_shard_records(p, self.vocab, winning_only=self.winning_only)
+            except Exception as exc:
+                print(f"[data] skipping unreadable shard {p.name}: {exc}")
+                continue
             n_seq = len(recs) // self.seq_len
             idxs = list(range(n_seq))
             if self.shuffle:
