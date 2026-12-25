@@ -194,7 +194,11 @@ class CheckpointManager:
         if scheduler is not None and (step_dir / "scheduler.pt").exists():
             scheduler.load_state_dict(torch.load(step_dir / "scheduler.pt", map_location=map_location, weights_only=False))
         if scaler is not None and (step_dir / "scaler.pt").exists():
-            scaler.load_state_dict(torch.load(step_dir / "scaler.pt", map_location=map_location, weights_only=False))
+            sc_state = torch.load(step_dir / "scaler.pt", map_location=map_location, weights_only=False)
+            if sc_state:
+                scaler.load_state_dict(sc_state)
+            else:
+                print("[ckpt] skipping empty scaler.pt (saved on CPU / disabled AMP)", flush=True)
         if restore_rng and (step_dir / "rng_state.pt").exists():
             _restore_rng(torch.load(step_dir / "rng_state.pt", map_location="cpu", weights_only=False))
 
