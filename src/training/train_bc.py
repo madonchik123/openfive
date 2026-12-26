@@ -484,7 +484,7 @@ def main() -> int:
             start_i = cursor.shard_idx % len(remote_shards)
             win = remote_shards[start_i : start_i + stream_batch]
             cache_root.mkdir(parents=True, exist_ok=True)
-            print(f"[data] fetching window {start_i}..{start_i + len(win) - 1} ({len(win)} shards) -> {cache_root}")
+            print(f"[data] fetching window {start_i}..{start_i + len(win) - 1} ({len(win)} shards) -> {cache_root}", flush=True)
             active_shards = []
             for rel in win:
                 try:
