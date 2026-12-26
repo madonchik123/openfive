@@ -44,7 +44,7 @@ LOCAL_GRID = 17           # 17x17 = 289
 GLOBAL_GRID = 32          # 32x32 = 1024
 MAP_CHANNELS = 10
 GLOBAL_SCALAR_DIM = 24
-UNIT_SCALAR_DIM = 40      # 0..16 core/econ/yaw, 17..23 fog/vel (v3), 24..39 unit_state bits
+UNIT_SCALAR_DIM = 40      # 0..16 core/econ/yaw, 17..23 fog/vel, 24..39 unit_state bits
 # Hero scalar indices (shared contract across dataset.py, live_policy.py, pack_tensors.py):
 #   0: hp_frac, 1: mp_frac, 2: x_norm, 3: y_norm, 4: dx_norm, 5: dy_norm,
 #   6: lvl_norm, 7: ab_pts, 8: atk_range_norm, 9: alive, 10: team_rel,
@@ -212,7 +212,7 @@ class OpenFiveNet(nn.Module):
             batch_first=True,
             norm_first=True,
         )
-        self.entity_attn = nn.TransformerEncoder(enc_layer, num_layers=cfg.attn_layers)
+        self.entity_attn = nn.TransformerEncoder(enc_layer, num_layers=cfg.attn_layers, enable_nested_tensor=False)
 
         # Temporal Core (LSTM / GRU) for Fog of War & long-horizon plans
         core_in = d_set * 3  # [global_tok, self_tok, mean_pooled_entities]
@@ -238,7 +238,7 @@ class OpenFiveNet(nn.Module):
         # Item buy head projects core state into item-embedding space (shares semantics!)
         self.buy_query = nn.Linear(d_core, d_ent)
 
-        # OpenFive v3 precision placement head: continuous sub-cell residual [-0.5, +0.5]
+        # OpenFive precision placement head: continuous sub-cell residual [-0.5, +0.5]
         # inside the winning 17x17 local_offset cell (turns ~188u grid into exact Spark Wraith /
         # Hook / Blink / Ward coordinates!).
         self.local_sub_offset_head = nn.Sequential(
@@ -247,7 +247,7 @@ class OpenFiveNet(nn.Module):
             nn.Linear(d_set, 2),
         )
 
-        # OpenFive v3 Fog-of-War belief-state heads (predict hidden enemy location & escape vector):
+        # OpenFive Fog-of-War belief-state heads (predict hidden enemy location & escape vector):
         # Factorized spatial grid basis keeps params tiny while preserving 2D map generalization.
         fog_rank = 64
         self.fog_enemy_query = nn.Linear(d_core, NUM_ENEMY_SLOTS * fog_rank)
@@ -368,10 +368,10 @@ class OpenFiveNet(nn.Module):
         all_item_embs = self.item_sem(all_item_ids)  # (N_item, d_ent)
         buy_logits = F.linear(self.buy_query(z), all_item_embs)
 
-        # OpenFive v3 precision sub-cell offset (bounded to [-0.5, 0.5] cell widths)
+        # OpenFive precision sub-cell offset (bounded to [-0.5, 0.5] cell widths)
         local_sub = torch.tanh(self.local_sub_offset_head(z)) * 0.5
 
-        # OpenFive v3 Fog-of-War enemy belief heads
+        # OpenFive Fog-of-War enemy belief heads
         fog_q = self.fog_enemy_query(z).reshape(BT, NUM_ENEMY_SLOTS, -1)
         fog_pos_logits = torch.matmul(fog_q, self.fog_grid_basis)  # (BT, 5, 1024)
         fog_delta = self.fog_enemy_delta_head(z).reshape(BT, NUM_ENEMY_SLOTS, 2)

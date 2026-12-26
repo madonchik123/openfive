@@ -1,9 +1,9 @@
-"""Smart-save, resumable Behavioral Cloning trainer for OpenFive v2/v3.
+"""Smart-save, resumable Behavioral Cloning trainer for OpenFive.
 
-OpenFive v3 additions:
+OpenFive training features:
   - Automatically prefers `tensors_v3/*.npz` (hero-chronological + native fog labels)
     and falls back to `tensors/*.npz` (with on-the-fly fog aug) or raw `shards/*.jsonl.zst`.
-  - Trains v3 auxiliary heads:
+  - Trains auxiliary heads:
       * `local_sub_offset` (2x weight on CAST_AB_POINT / USE_ITEM_POINT for Spark Wraith /
         Hook / Blink / Ward precision!)
       * `enemy_fog_grid` + `enemy_fog_delta` (Fog-of-War enemy tracking & intercept vector!)
@@ -15,6 +15,7 @@ OpenFive v3 additions:
 from __future__ import annotations
 
 import argparse
+import copy
 import math
 import os
 import sys
@@ -39,24 +40,52 @@ from src.training.hf_sync import download_latest_checkpoint, download_shard, lis
 from src.training.surgery import transfer_weights
 
 
-# Gentle inverse-frequency weights so rare spells/items are learned cleanly without
-# dominating MOVE_OFFSET or skewing BOTinok's intent_scores toward over-aggression!
+# OpenFive action weights calibrated from real `tensors_v3` distributions:
+#   MOVE_OFF ~67%, ATK_UNIT ~13%, MOVE_GLB ~11%, CAST_NO ~1-6%,
+#   STOP/ITEM_NO ~1%, CAST_PT ~0.9%, CAST_TGT ~0.6%, ITEM_PT ~0.35%, BUY/TRAIN ~0.2%.
+# Build Brain owns item purchasing 100%, so BUY/TRAIN are softly downweighted to
+# stop them from distorting combat/movement logits.
 ACTION_CLASS_WEIGHTS = torch.tensor([
-    1.0,  # 0: NOOP
-    1.0,  # 1: MOVE_OFFSET
-    1.2,  # 2: MOVE_GLOBAL
-    1.1,  # 3: ATTACK_UNIT
-    1.4,  # 4: ATTACK_MOVE
-    1.5,  # 5: CAST_AB_NO_TARGET
-    1.7,  # 6: CAST_AB_TARGET
-    1.7,  # 7: CAST_AB_POINT (Spark Wraith, Hook, Arrow, Chrono!)
-    1.5,  # 8: USE_ITEM_NO_TARGET (BKB, Stick, Smoke, Neutrals)
-    1.8,  # 9: USE_ITEM_TARGET (Force, Glimmer, Hex, Neutrals)
-    1.8,  # 10: USE_ITEM_POINT (Blink, TP, Wards)
-    1.2,  # 11: STOP_HOLD
-    1.6,  # 12: PURCHASE_ITEM
-    1.6,  # 13: TRAIN_ABILITY
+    1.0,   # 0: NOOP
+    1.0,   # 1: MOVE_OFFSET
+    1.3,   # 2: MOVE_GLOBAL
+    1.25,  # 3: ATTACK_UNIT
+    1.6,   # 4: ATTACK_MOVE
+    1.5,   # 5: CAST_AB_NO_TARGET
+    2.2,   # 6: CAST_AB_TARGET
+    2.2,   # 7: CAST_AB_POINT (Spark Wraith, Hook, Arrow, LSA, Chrono!)
+    1.6,   # 8: USE_ITEM_NO_TARGET (BKB, Stick, Smoke, Neutrals)
+    2.2,   # 9: USE_ITEM_TARGET (Force, Glimmer, Hex, Bloodthorn)
+    2.2,   # 10: USE_ITEM_POINT (Blink, TP, Wards)
+    1.3,   # 11: STOP_HOLD
+    0.5,   # 12: PURCHASE_ITEM (delegated to Build Brain)
+    0.8,   # 13: TRAIN_ABILITY
 ], dtype=torch.float32)
+
+
+class ModelEMA:
+    """Exponential Moving Average of trainable model parameters (kills streaming BC variance)."""
+
+    def __init__(self, model: torch.nn.Module, decay: float = 0.999):
+        self.decay = float(decay)
+        self.updates = 0
+        self.ema = copy.deepcopy(model).eval()
+        if hasattr(self.ema, "core") and hasattr(self.ema.core, "flatten_parameters"):
+            self.ema.core.flatten_parameters()
+        for p in self.ema.parameters():
+            p.requires_grad_(False)
+
+    @torch.no_grad()
+    def update(self, model: torch.nn.Module) -> None:
+        self.updates += 1
+        d = min(self.decay, (1.0 + self.updates) / (10.0 + self.updates))
+        msd = model.state_dict()
+        for k, v in self.ema.state_dict().items():
+            if v.dtype.is_floating_point:
+                src = msd[k].detach()
+                v.mul_(d).add_(src, alpha=1.0 - d)
+            else:
+                v.copy_(msd[k])
 
 
 def resolve_shards(
@@ -109,6 +138,9 @@ def compute_loss(
     label_smooth: float = 0.02,
     action_weights: torch.Tensor | None = None,
     winning_only: bool = False,
+    lose_weight: float = 0.45,
+    game_time_norm: torch.Tensor | None = None,
+    win_smooth: float = 0.0,
 ):
     y_act = batch["y_action"]
     y_tg = batch["y_target"]
@@ -117,7 +149,7 @@ def compute_loss(
     y_buy = batch["y_buy"]
     y_win = batch["y_win"]
 
-    sample_w = torch.where(y_win > 0.5, 1.0, 0.35).reshape(-1)
+    sample_w = torch.where(y_win > 0.5, 1.0, lose_weight).reshape(-1)
     ce_per = F.cross_entropy(
         out["action_type"].reshape(-1, out["action_type"].shape[-1]),
         y_act.reshape(-1),
@@ -134,9 +166,19 @@ def compute_loss(
         out["global_grid"].reshape(-1, out["global_grid"].shape[-1]),
         y_glob.reshape(-1),
     )
-    loss_win = F.binary_cross_entropy_with_logits(out["win_prob"], y_win)
+    # Time-aware win-label smoothing: prevents early-game drafts from forcing 99.9% / 0.1% logits!
+    if win_smooth > 0.0:
+        if game_time_norm is not None:
+            t_frac = game_time_norm.clamp(0.0, 1.0)
+            eps = 0.03 + win_smooth * (1.0 - t_frac)
+        else:
+            eps = win_smooth
+        y_win_t = y_win * (1.0 - 2.0 * eps) + eps
+    else:
+        y_win_t = y_win
+    loss_win = F.binary_cross_entropy_with_logits(out["win_prob"], y_win_t)
 
-    loss = loss_act + 0.5 * loss_loc + 0.25 * loss_glob + (0.0 if winning_only else 0.25 * loss_win)
+    loss = loss_act + 0.5 * loss_loc + 0.25 * loss_glob + (0.0 if winning_only else 0.30 * loss_win)
 
     y_ab = batch.get("y_ab_slot")
     if y_ab is not None and (y_ab >= 0).any():
@@ -162,26 +204,26 @@ def compute_loss(
         )
 
     if (y_buy >= 0).any():
-        loss = loss + 0.6 * F.cross_entropy(
+        loss = loss + 0.25 * F.cross_entropy(
             out["buy_item"].reshape(-1, out["buy_item"].shape[-1]),
             y_buy.reshape(-1),
             ignore_index=-100,
         )
 
-    # OpenFive v3: continuous sub-cell placement (2x weight on point-cast spells & items!)
+    # OpenFive: continuous sub-cell placement (3x weight on point-cast spells & items!)
     loss_sub_val = 0.0
     y_sub = batch.get("y_local_sub")
     if y_sub is not None and "local_sub_offset" in out:
         act_f = y_act
         is_spatial = (act_f == 1) | (act_f == 4) | (act_f == 7) | (act_f == 10)
         if is_spatial.any():
-            sw = torch.where((act_f == 7) | (act_f == 10), 2.0, 1.0) * is_spatial.float()
+            sw = torch.where((act_f == 7) | (act_f == 10), 3.0, 1.0) * is_spatial.float()
             per_sub = F.smooth_l1_loss(out["local_sub_offset"], y_sub, reduction="none").mean(dim=-1)
             loss_sub = (per_sub * sw).sum() / sw.sum().clamp_min(1.0)
-            loss = loss + 0.6 * loss_sub
+            loss = loss + 0.75 * loss_sub
             loss_sub_val = float(loss_sub.detach().item())
 
-    # OpenFive v3: Fog-of-War enemy belief-state tracking (32x32 heatmap + intercept delta)
+    # OpenFive: Fog-of-War enemy belief-state tracking (32x32 heatmap + intercept delta)
     loss_fog_val = 0.0
     y_fg = batch.get("y_enemy_fog_grid")
     if y_fg is not None and "enemy_fog_grid" in out and (y_fg >= 0).any():
@@ -202,7 +244,7 @@ def compute_loss(
         loss = loss + 0.45 * fd_loss
         loss_fog_val += float(fd_loss.detach().item())
 
-    # OpenFive v3: future macro waypoint (bounty runes, lane rotations, farming routes)
+    # OpenFive: future macro waypoint (bounty runes, lane rotations, farming routes)
     y_wp = batch.get("y_macro_wp")
     if y_wp is not None and "macro_waypoint" in out and (y_wp >= 0).any():
         loss = loss + 0.2 * F.cross_entropy(
@@ -211,7 +253,7 @@ def compute_loss(
             ignore_index=-100,
         )
 
-    # OpenFive v3: 10-second death risk prediction (stops suicide dives!)
+    # OpenFive: 10-second death risk prediction (stops suicide dives!)
     loss_dth_val = 0.0
     y_dth = batch.get("y_death_10s")
     if y_dth is not None and "death_risk" in out and (y_dth >= 0.0).any():
@@ -235,20 +277,38 @@ def compute_loss(
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", required=True)
-    ap.add_argument("--run-id", default="openfive_v3")
+    ap.add_argument("--run-id", default="openfive")
     ap.add_argument("--hf-repo", default=None)
+    ap.add_argument("--shards-dir", default="", help="Override config data.shards_dir")
+    ap.add_argument("--ckpt-dir", default="", help="Override config checkpoint.dir")
     ap.add_argument("--prefer-prefix", default="tensors_v3/")
     ap.add_argument("--init-from", default=None, help="Optional v2 model.pt for surgery warm-start")
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--winning-only", action="store_true")
     ap.add_argument("--max-steps", type=int, default=0)
     ap.add_argument("--max-shards", type=int, default=0)
-    ap.add_argument("--stream-batch", type=int, default=5)
+    ap.add_argument("--stream-batch", type=int, default=20)
+    ap.add_argument("--val-dir", default="", help="Local directory of held-out validation .npz shards")
+    ap.add_argument("--val-shards", type=int, default=6, help="Number of tail HF shards held out for val when --val-dir is empty")
+    ap.add_argument("--val-max-seqs", type=int, default=96, help="Max seqs per val shard during eval")
+    ap.add_argument("--eval-every", type=int, default=0, help="Run held-out val eval every N steps (default=save_every)")
+    ap.add_argument("--save-every", type=int, default=0, help="Override config checkpoint.save_every_steps")
+    ap.add_argument("--lr", type=float, default=0.0, help="Override config training.lr")
+    ap.add_argument("--warmup-steps", type=int, default=-1, help="Override config training.warmup_steps")
+    ap.add_argument("--micro-batch-size", type=int, default=0, help="Override config training.micro_batch_size")
+    ap.add_argument("--grad-accum", type=int, default=0, help="Override config training.grad_accum_steps")
+    ap.add_argument("--win-smooth", type=float, default=0.14, help="Early-game win-prob label smoothing amplitude")
+    ap.add_argument("--lose-weight", type=float, default=0.45, help="Action loss weight for losing-team samples")
+    ap.add_argument("--ema-decay", type=float, default=0.999, help="EMA weight decay (0 disables EMA)")
     ap.add_argument("--no-fog-aug-v2", action="store_true")
     ap.add_argument("--sync-hf", action="store_true", help="Also push checkpoints to HF Hub (works alongside Google Drive!)")
     args = ap.parse_args()
 
     cfg = load_config(args.config)
+    if args.shards_dir:
+        cfg["data"]["shards_dir"] = args.shards_dir
+    if args.ckpt_dir:
+        cfg["checkpoint"]["dir"] = args.ckpt_dir
     c_hash = config_hash(cfg)
     hf_repo = args.hf_repo or cfg["data"].get("hf_dataset_repo") or os.environ.get("HF_DATASET_REPO", "")
 
@@ -284,8 +344,8 @@ def main() -> int:
         n_new = sum(1 for v in rep.values() if v == "new")
         print(f"[surgery] warm-started from {args.init_from}: exact={n_exact} new={n_new} total={len(rep)}", flush=True)
 
-    base_lr = float(cfg["training"]["lr"])
-    warmup_steps = int(cfg["training"].get("warmup_steps", 500))
+    base_lr = args.lr if args.lr > 0.0 else float(cfg["training"]["lr"])
+    warmup_steps = args.warmup_steps if args.warmup_steps >= 0 else int(cfg["training"].get("warmup_steps", 500))
     opt = torch.optim.AdamW(
         model.parameters(),
         lr=base_lr,
@@ -331,14 +391,40 @@ def main() -> int:
     if not local_shards and not remote_shards:
         print("[train] ERROR: no shards found locally or on HF Hub!", file=sys.stderr)
         return 1
+
+    # Held-out validation split (NEVER trained on — picks best/ honestly!)
+    val_batches = None
+    val_paths: list[Path] = []
+    if args.val_dir:
+        val_paths = sorted(Path(args.val_dir).rglob("*.npz"))
+    elif remote_shards and is_bin and args.val_shards > 0 and len(remote_shards) > args.val_shards + 10:
+        held_out = remote_shards[-args.val_shards:]
+        remote_shards = remote_shards[:-args.val_shards]
+        val_cache = Path(tempfile.gettempdir()) / "openfive_val_cache"
+        val_cache.mkdir(parents=True, exist_ok=True)
+        for rel in held_out:
+            try:
+                val_paths.append(download_shard(hf_repo, rel, cache_dir=str(val_cache)).resolve())
+            except Exception as exc:
+                print(f"[val] skip val shard {rel}: {exc}", flush=True)
+    if val_paths:
+        from src.eval.eval_openfive import evaluate_model, load_val_batches
+        val_batches = load_val_batches(val_paths, max_seqs_per_shard=args.val_max_seqs)
+        print(f"[val] loaded {len(val_paths)} held-out shard(s): {[p.name for p in val_paths]}", flush=True)
+
     total_shards = len(local_shards) + len(remote_shards)
-    print(f"[data] ready: {total_shards} shard(s) ({'binary .npz' if is_bin else 'jsonl.zst'})", flush=True)
+    print(f"[data] ready: {total_shards} train shard(s) ({'binary .npz' if is_bin else 'jsonl.zst'})", flush=True)
     action_weights = ACTION_CLASS_WEIGHTS.to(device)
 
+    ema = ModelEMA(model, decay=args.ema_decay) if args.ema_decay > 0.0 else None
+    if ema is not None:
+        print(f"[ema] enabled (decay={args.ema_decay})", flush=True)
+
     seq_len = int(cfg["training"]["tbptt_len"])
-    micro_bs = int(cfg["training"]["micro_batch_size"])
-    grad_accum = int(cfg["training"]["grad_accum_steps"])
-    save_every = int(cfg["checkpoint"]["save_every_steps"])
+    micro_bs = args.micro_batch_size if args.micro_batch_size > 0 else int(cfg["training"]["micro_batch_size"])
+    grad_accum = args.grad_accum if args.grad_accum > 0 else int(cfg["training"]["grad_accum_steps"])
+    save_every = args.save_every if args.save_every > 0 else int(cfg["checkpoint"]["save_every_steps"])
+    eval_every = args.eval_every if args.eval_every > 0 else save_every
     max_steps = args.max_steps if args.max_steps > 0 else int(cfg["training"]["max_steps"])
     grad_clip = float(cfg["training"]["grad_clip"])
     label_smooth = float(cfg["action_heads"]["label_smoothing"])
@@ -351,8 +437,31 @@ def main() -> int:
     t_start = time.time()
     last_metrics: dict[str, float] = {}
 
-    def flush_checkpoint(is_best: bool = False) -> None:
-        ckpt_mgr.save(model, opt, cursor, cfg_hash=c_hash, scaler=scaler, metrics=last_metrics, is_best=is_best)
+    def run_val_eval() -> dict | None:
+        if not val_batches:
+            return None
+        from src.eval.eval_openfive import evaluate_model
+        eval_net = ema.ema if ema is not None else model
+        if hasattr(eval_net, "core") and hasattr(eval_net.core, "flatten_parameters"):
+            eval_net.core.flatten_parameters()
+        vm = evaluate_model(eval_net, val_batches, device, batch_size=min(64, max(16, micro_bs)))
+        print(
+            f"[VAL step {cursor.global_step}] score={vm['val_score']:.4f} "
+            f"top1={vm['top1']*100:.1f}% top3={vm['top3']*100:.1f}% f1={vm['macro_f1']*100:.1f}% "
+            f"aim={vm['aim_sub']:.0f}u(pt={vm['aim_point_cast']:.0f}u) fog={vm['fog_gain']:+.0f}u "
+            f"win={vm['win_acc']*100:.1f}%(bce={vm['win_bce']:.3f},ece={vm['win_ece']:.3f},T={vm['win_temp']}) "
+            f"dth={vm['dth_auroc']:.3f}({vm['dth_sep']:.1f}x)",
+            flush=True,
+        )
+        return vm
+
+    def flush_checkpoint(is_best: bool = False, val_metrics: dict | None = None) -> None:
+        save_metrics = dict(last_metrics)
+        if val_metrics:
+            save_metrics["val"] = val_metrics
+        # Save EMA weights directly to model.pt when EMA is active so best/ & deployments get smoothed weights!
+        target_model = ema.ema if (ema is not None and ema.updates >= 10) else model
+        ckpt_mgr.save(target_model, opt, cursor, cfg_hash=c_hash, scaler=scaler, metrics=save_metrics, is_best=is_best)
         want_hf = (sync_backend == "hf_hub" or args.sync_hf) and bool(hf_repo)
         if want_hf:
             if not os.environ.get("HF_TOKEN"):
@@ -431,6 +540,9 @@ def main() -> int:
                     label_smooth=label_smooth,
                     action_weights=action_weights,
                     winning_only=args.winning_only,
+                    lose_weight=args.lose_weight,
+                    game_time_norm=obs["global_scalars"][:, :, 0],
+                    win_smooth=args.win_smooth,
                 )
                 scaled_loss = loss / grad_accum
 
@@ -448,6 +560,8 @@ def main() -> int:
             scaler.step(opt)
             scaler.update()
             opt.zero_grad(set_to_none=True)
+            if ema is not None:
+                ema.update(model)
             cursor.global_step += 1
 
             if cursor.global_step in (1, 5) or cursor.global_step % 10 == 0 or cursor.global_step == max_steps:
@@ -461,11 +575,25 @@ def main() -> int:
                     flush=True,
                 )
 
+            val_m = None
+            did_eval = False
+            if cursor.global_step % eval_every == 0:
+                val_m = run_val_eval()
+                did_eval = True
+                if val_m is not None and val_m["val_score"] < cursor.best_val_loss:
+                    cursor.best_val_loss = val_m["val_score"]
+                    target_m = ema.ema if (ema is not None and ema.updates >= 10) else model
+                    ckpt_mgr.save(target_m, opt, cursor, cfg_hash=c_hash, scaler=scaler, metrics={**last_metrics, "val": val_m}, is_best=True)
+                    print(f"[ckpt] NEW BEST val_score={cursor.best_val_loss:.4f} at step {cursor.global_step}!", flush=True)
             if cursor.global_step % save_every == 0 or ckpt_mgr.stop_requested:
-                is_best = last_metrics["loss"] < cursor.best_val_loss
+                if val_m is None and val_batches is not None:
+                    val_m = run_val_eval()
+                    did_eval = True
+                score_now = val_m["val_score"] if val_m is not None else last_metrics["loss"]
+                is_best = score_now < cursor.best_val_loss
                 if is_best:
-                    cursor.best_val_loss = last_metrics["loss"]
-                flush_checkpoint(is_best=is_best)
+                    cursor.best_val_loss = score_now
+                flush_checkpoint(is_best=is_best, val_metrics=val_m)
 
             if cursor.global_step >= max_steps or ckpt_mgr.stop_requested:
                 break
@@ -484,11 +612,15 @@ def main() -> int:
             else:
                 cursor.shard_idx = next_shard_idx
 
-    is_best = bool(last_metrics) and last_metrics.get("loss", float("inf")) < cursor.best_val_loss
-    if is_best:
-        cursor.best_val_loss = last_metrics["loss"]
-    flush_checkpoint(is_best=is_best)
-    print(f"[train] finished cleanly at step={cursor.global_step}")
+    already_saved = (cursor.global_step % save_every == 0)
+    final_val = run_val_eval() if (val_batches is not None and cursor.global_step % eval_every != 0 and not already_saved) else None
+    if not already_saved:
+        final_score = final_val["val_score"] if final_val is not None else last_metrics.get("loss", float("inf"))
+        is_best = bool(last_metrics) and final_score < cursor.best_val_loss
+        if is_best:
+            cursor.best_val_loss = final_score
+        flush_checkpoint(is_best=is_best, val_metrics=final_val)
+    print(f"[train] finished cleanly at step={cursor.global_step} best_val={cursor.best_val_loss:.4f}")
     return 0
 
 

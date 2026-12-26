@@ -1,4 +1,4 @@
-"""Dedicated OpenFive v3 Macro Brain Evaluation Harness.
+"""Dedicated OpenFive Macro Brain Evaluation Harness.
 
 Measures on real pro/Immortal replay sequences (with simulated Fog of War):
   - Top-1 and Top-3 action/intent accuracy
@@ -72,7 +72,7 @@ def main() -> int:
     incompat = model.load_state_dict(state, strict=False)
     is_v3 = len(incompat.missing_keys) == 0
     model.eval()
-    print(f"[eval] ckpt={args.ckpt} v3={is_v3} device={device} missing_v3_tensors={len(incompat.missing_keys)}", flush=True)
+    print(f"[eval] ckpt={args.ckpt} full={is_v3} device={device} missing_tensors={len(incompat.missing_keys)}", flush=True)
 
     if args.shard:
         shard_path = Path(args.shard)
@@ -147,7 +147,7 @@ def main() -> int:
         if seq_count >= args.max_seqs:
             break
 
-    print("\n=== OpenFive v3 Macro Brain Eval ===")
+    print("\n=== OpenFive Macro Brain Eval ===")
     print(f"Samples:          {total} ({seq_count} hero-chronological 16-step sequences)")
     print(f"Top-1 action acc: {top1 / max(1, total) * 100:.1f}% ({top1}/{total})")
     print(f"Top-3 action acc: {top3 / max(1, total) * 100:.1f}% ({top3}/{total})")

@@ -1,4 +1,4 @@
-"""Live Neural Policy & BOTinok Strategic Brain wrapper for OpenFive v2/v3 File IPC.
+"""Live Neural Policy & BOTinok Strategic Brain wrapper for OpenFive.
 
 Outputs a constant-size O(1) JSON brain contract every tick (<=15 ms on RTX 3060):
   - `action` / `pred` / `pos` / `target_id` / `slot` (direct control for openfive_bridge.lua)
@@ -16,7 +16,7 @@ Features:
   - Automatic checkpoint hot-reload (watches mtime every 2.0s — drop a newer `model.pt`
     into `checkpoints/` and BOTinok's brain upgrades live with zero restart!).
   - Item buying permanently disabled (`legal[12] = False`) — delegated to OpenDota build helper.
-  - Seamless v2 and v3 checkpoint loading (`strict=False` with clear status log).
+  - Seamless checkpoint loading (`strict=False` with clear status log).
 """
 from __future__ import annotations
 
@@ -83,8 +83,9 @@ class LivePolicy:
         cfg_path: Path,
         root: Path,
         device_str: str = "cuda",
-        move_temperature: float = 0.35,
-        move_inertia: float = 0.40,
+        move_temperature: float = 0.30,
+        move_inertia: float = 0.45,
+        win_temperature: float = 1.0,
         hot_reload_interval: float = 2.0,
     ):
         self.ckpt_path = Path(ckpt_path)
@@ -95,11 +96,17 @@ class LivePolicy:
         self.device = torch.device("cuda" if (device_str == "cuda" and torch.cuda.is_available()) else "cpu")
         self.move_temperature = float(move_temperature)
         self.move_inertia = float(move_inertia)
+        self.win_temperature = max(0.5, float(win_temperature))
         self.hot_reload_interval = float(hot_reload_interval)
         self._last_reload_check = 0.0
         self._ckpt_mtime = 0.0
         self._smooth_offset: tuple[float, float] | None = None
         self._smooth_intents: dict[str, float] | None = None
+        self._smooth_win_p: float | None = None
+        self._smooth_death_p: float | None = None
+        self._held_goal: tuple[float, float] | None = None
+        self._cand_goal: tuple[float, float] | None = None
+        self._cand_goal_streak: int = 0
         self._rng = np.random.default_rng()
 
         self.m_cfg = OpenFiveConfig(
@@ -143,10 +150,10 @@ class LivePolicy:
         except OSError:
             self._ckpt_mtime = 0.0
         if incompat.missing_keys:
-            print(f"[live-policy] loaded legacy v2 ckpt (new v3 heads uninitialized: {len(incompat.missing_keys)} tensors)", flush=True)
+            print(f"[live-policy] loaded partial ckpt (uninitialized heads: {len(incompat.missing_keys)} tensors)", flush=True)
         print(
             f"[live-policy] loaded {path.name} ({sum(p.numel() for p in self.model.parameters())/1e6:.2f}M) "
-            f"v3={self.is_v3_ckpt} on {self.device}",
+            f"full={self.is_v3_ckpt} on {self.device}",
             flush=True,
         )
 
@@ -177,6 +184,11 @@ class LivePolicy:
             self.last_move_pos = None
             self._smooth_offset = None
             self._smooth_intents = None
+            self._smooth_win_p = None
+            self._smooth_death_p = None
+            self._held_goal = None
+            self._cand_goal = None
+            self._cand_goal_streak = 0
             print(f"[live-policy] reset LSTM state (hero_id={hid}, t={game_time:.1f}s)", flush=True)
         self.last_game_time = game_time
 
@@ -266,7 +278,7 @@ class LivePolicy:
             "push": _clamp(push, 200.0, 795.0),
         }
         # Smooth frame-to-frame logit jitter so close scores do not thrash behaviors.
-        alpha = 0.28
+        alpha = 0.22
         if self._smooth_intents is None:
             self._smooth_intents = dict(raw_intents)
         else:
@@ -466,6 +478,7 @@ class LivePolicy:
             legal[4] = True
             legal[11] = True
             legal[12] = False  # OpenDota build helper owns item buying 100%!
+            legal[13] = False  # HUD ability leveling should not skew combat/move ratios!
             if visible_enemies or nearby:
                 legal[3] = True
             if my_ready_ab_slots and not me.get("silenced"):
@@ -496,8 +509,23 @@ class LivePolicy:
 
         act_probs = F.softmax(out["action_type"][0, 0], dim=-1).cpu().numpy()
         act_cls = int(act_probs.argmax())
-        win_p = float(torch.sigmoid(out["win_prob"][0, 0]).item())
-        death_p = float(torch.sigmoid(out["death_risk"][0, 0]).item())
+        raw_win_p = float(torch.sigmoid(out["win_prob"][0, 0] / self.win_temperature).item())
+        raw_death_p = float(torch.sigmoid(out["death_risk"][0, 0]).item())
+
+        # Smooth win_prob gently so the macro trend never whipsaws 95% <-> 5%.
+        if self._smooth_win_p is None:
+            win_p = raw_win_p
+        else:
+            win_p = self._smooth_win_p + 0.16 * (raw_win_p - self._smooth_win_p)
+        self._smooth_win_p = win_p
+
+        # Asymmetric EMA on death_risk: fast rise on sudden burst danger, slower decay so we don't re-engage blindly!
+        if self._smooth_death_p is None:
+            death_p = raw_death_p
+        else:
+            a_d = 0.40 if raw_death_p > self._smooth_death_p else 0.14
+            death_p = self._smooth_death_p + a_d * (raw_death_p - self._smooth_death_p)
+        self._smooth_death_p = death_p
 
         # Local move offset with controlled sampling (for human-like lane spacing!) + sub-cell precision
         loc_logits = out["local_offset"][0, 0].clone()
@@ -527,19 +555,48 @@ class LivePolicy:
         self._smooth_offset = (dx, dy)
         dx, dy = round(dx, 1), round(dy, 1)
 
-        # Macro waypoint: prefer v3 macro_waypoint head when trained, else global_grid
+        # Macro waypoint with spatial hysteresis (kills cross-map U-turn flip-flopping!).
         if self.is_v3_ckpt and "macro_waypoint" in out:
             wp_idx = int(out["macro_waypoint"][0, 0].argmax().item())
         else:
             wp_idx = int(out["global_grid"][0, 0].argmax().item())
-        mx_wp, my_wp = _grid_to_xy(wp_idx, GLOBAL_GRID, MAP_HALF)
+        raw_wp_x, raw_wp_y = _grid_to_xy(wp_idx, GLOBAL_GRID, MAP_HALF)
+        if self._held_goal is None:
+            self._held_goal = (raw_wp_x, raw_wp_y)
+            self._cand_goal = None
+            self._cand_goal_streak = 0
+        else:
+            hx_g, hy_g = self._held_goal
+            arrived = math.hypot(my_x - hx_g, my_y - hy_g) < 600.0
+            shift = math.hypot(raw_wp_x - hx_g, raw_wp_y - hy_g)
+            if arrived:
+                self._held_goal = (raw_wp_x, raw_wp_y)
+                self._cand_goal = None
+                self._cand_goal_streak = 0
+            elif shift > 1100.0:
+                if self._cand_goal is not None and math.hypot(raw_wp_x - self._cand_goal[0], raw_wp_y - self._cand_goal[1]) < 900.0:
+                    self._cand_goal_streak += 1
+                else:
+                    self._cand_goal = (raw_wp_x, raw_wp_y)
+                    self._cand_goal_streak = 1
+                if self._cand_goal_streak >= 3:
+                    self._held_goal = (raw_wp_x, raw_wp_y)
+                    self._cand_goal = None
+                    self._cand_goal_streak = 0
+            else:
+                # Gently track small refinements to the current macro area.
+                self._held_goal = (hx_g + 0.25 * (raw_wp_x - hx_g), hy_g + 0.25 * (raw_wp_y - hy_g))
+                self._cand_goal = None
+                self._cand_goal_streak = 0
+        mx_wp, my_wp = round(self._held_goal[0], 1), round(self._held_goal[1], 1)
         glob_idx = int(out["global_grid"][0, 0].argmax().item())
         gx, gy = _grid_to_xy(glob_idx, GLOBAL_GRID, MAP_HALF)
         tg_slot = int(out["target_unit"][0, 0].argmax().item())
         tg_id = slot_to_ent_id.get(tg_slot)
 
         # Fog-of-war enemy intercept predictions:
-        # Use exact facing-direction * move_speed * dt extrapolation while checkpoint fog head is still early!
+        # Hybrid blend of facing/velocity extrapolation + trained neural enemy_fog_delta head!
+        fog_delta_np = out["enemy_fog_delta"][0, 0].cpu().numpy() if (self.is_v3_ckpt and "enemy_fog_delta" in out) else None
         fog_preds: list[dict[str, Any]] = []
         for eslot, eh, lx, ly, dt_f in fogged_enemies:
             if not (0 <= eslot < NUM_ENEMY_SLOTS):
@@ -550,12 +607,20 @@ class LivePolicy:
             evy = float(eh.get("vy", 0.0))
             lead = min(dt_f, 6.0)
             if math.hypot(evx, evy) >= 40.0:
-                px = lx + evx * lead
-                py = ly + evy * lead
+                px_phys = lx + evx * lead
+                py_phys = ly + evy * lead
             else:
-                # Project along last-seen facing direction at hero's actual move speed
-                px = lx + math.cos(yaw_rad) * spd * lead
-                py = ly + math.sin(yaw_rad) * spd * lead
+                px_phys = lx + math.cos(yaw_rad) * spd * lead
+                py_phys = ly + math.sin(yaw_rad) * spd * lead
+            if fog_delta_np is not None and dt_f >= 1.0:
+                px_nn = lx + float(fog_delta_np[eslot, 0]) * LOCAL_RADIUS
+                py_nn = ly + float(fog_delta_np[eslot, 1]) * LOCAL_RADIUS
+                # Trust neural belief more as time in fog grows beyond straight-line physics!
+                w_nn = min(0.55, 0.15 + 0.05 * dt_f)
+                px = (1.0 - w_nn) * px_phys + w_nn * px_nn
+                py = (1.0 - w_nn) * py_phys + w_nn * py_nn
+            else:
+                px, py = px_phys, py_phys
             conf = math.exp(-dt_f / 6.0)
             short = str(eh.get("name", "enemy")).replace("npc_dota_hero_", "")
             fog_preds.append({

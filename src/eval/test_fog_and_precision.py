@@ -1,8 +1,8 @@
-"""End-to-end verification suite for OpenFive v3:
+"""End-to-end verification suite for OpenFive:
   1. Grid/sub-cell coordinate round-trip (confirms INV_2_LOCAL_R scale bug is fixed!)
-  2. OpenFiveNet v3 forward + backward + all v3 losses finite & active
-  3. Surgery transfer test from legacy v2 checkpoint -> v3 model (if ckpt present)
-  4. LivePolicy v3 test with a dormant fogged enemy hero (verifies fog_preds + death_risk)
+  2. OpenFiveNet forward + backward + all losses finite & active
+  3. Surgery transfer test from legacy checkpoint -> current model (if ckpt present)
+  4. LivePolicy test with a dormant fogged enemy hero (verifies fog_preds + death_risk)
 """
 from __future__ import annotations
 
@@ -96,7 +96,7 @@ def test_v3_forward_backward() -> OpenFiveNet:
     assert math.isfinite(m["loss"]) and m["fog"] > 0 and m["sub"] > 0
     loss.backward()
     n_params = sum(p.numel() for p in model.parameters())
-    print(f"[PASS] 2. OpenFiveNet v3 ({n_params/1e6:.2f}M params) fwd+bwd on {device}: "
+    print(f"[PASS] 2. OpenFiveNet ({n_params/1e6:.2f}M params) fwd+bwd on {device}: "
           f"loss={m['loss']:.3f} fog={m['fog']:.3f} sub={m['sub']:.3f}")
     return model
 
@@ -162,7 +162,7 @@ def main() -> int:
     model = test_v3_forward_backward()
     test_v2_surgery(model)
     test_live_policy_dormant_fog()
-    print("[ALL PASS] OpenFive v3 suite green!")
+    print("[ALL PASS] OpenFive suite green!")
     return 0
 
 

@@ -1,6 +1,6 @@
-"""Fast streaming Behavioral Cloning Dataset for OpenFive v2/v3.
+"""Fast streaming Behavioral Cloning Dataset for OpenFive.
 
-Key OpenFive v3 upgrades:
+Key OpenFive features:
   - Fixed 2x coordinate scale bug in `_local_xy_to_grid` (`INV_2_LOCAL_R` instead of `INV_LOCAL_R`),
     so (0, 0) maps cleanly to the center cell (8, 8) instead of clamping to the edge!
   - Continuous sub-cell residual target `y_local_sub` in [-0.5, +0.5] for exact
@@ -269,6 +269,10 @@ def iter_shard_samples(
             continue
 
         gt = float(frame.get("gt", 0.0))
+        if gt <= 0.0:
+            raw_t = float(frame.get("t", 0.0))
+            if raw_t > 0.0:
+                gt = raw_t / 30.0
         is_night = (int(max(0.0, gt) // DAY_NIGHT_PERIOD_SEC) % 2) == 1
         hero_vr = 800.0 if is_night else 1800.0
         hero_vr2 = hero_vr * hero_vr
@@ -536,7 +540,7 @@ def iter_shard_samples(
                 hero_sc[slot, 8] = atk_r / 800.0
                 hero_sc[slot, 9] = 1.0 if true_alive else 0.0
                 hero_sc[slot, 10] = 1.0 if t_num == my_team else -1.0
-                # OpenFive v3 fog & velocity features (slots 17..23)
+                # OpenFive fog & velocity features (slots 17..23)
                 hero_sc[slot, 17] = 1.0 if is_vis else 0.0
                 hero_sc[slot, 18] = min(1.0, math.log1p(dt_fog) / LOG_60)
                 hero_sc[slot, 19] = max(-2.0, min(2.0, vx / 600.0))
@@ -836,7 +840,7 @@ class TensorShardDataset(IterableDataset):
 
 
 class ReplaySequenceDataset(IterableDataset):
-    """True streaming hero-chronological sequence dataset (OpenFive v3)."""
+    """True streaming hero-chronological sequence dataset (OpenFive)."""
 
     def __init__(
         self,
